@@ -29,10 +29,12 @@ import {
   type DeskObject,
   type DeskOp,
   type InsightDeskObject,
+  type ListDeskObject,
+  type RecordDeskObject,
   type SectionDeskObject,
   type TableDeskObject,
+  type WidgetDeskObject,
 } from './desk.ts';
-import { residualTorCalculation, type CalculationBlock } from './insight.ts';
 import { renderCalculationBlock, renderInsightWidget } from './insight-render.ts';
 import { renderSectionObject } from './section-render.ts';
 import {
@@ -46,20 +48,20 @@ import {
   type ViewId,
 } from './schema.ts';
 import { esc } from './util.ts';
+import type { Message, MessagePart } from './message.ts';
+import { PERMANENT_SAMPLE_ERRORS, agentRules, loadSample, type SampleError, type SampleFn, type SampleTool, type SampleTurn } from './agent/claude.ts';
+import { buildTools, type WorkspaceOps } from './agent/tools.ts';
+import { dataSource, formatValue, type Filter, type Sort } from './workspace/datasource.ts';
+import { entityField, entityType } from './workspace/entity.ts';
+import { TODAY_ISO } from './workspace/policies.ts';
+import { ACTIVE_SCOPE } from './workspace/scope.ts';
+import { renderList, renderRecord, renderWidget } from './workspace/templates.ts';
 
-type DeskMode = 'roster' | 'focus';
+/** roster = attention list; focus = one issue's case desk; browse = free desk (entities, no case). */
+type DeskMode = 'roster' | 'focus' | 'browse';
 type ModalKind = 'settings' | 'confirm-remove' | null;
 type DrawerRange = 'today' | 'week' | 'last-week' | 'month' | 'custom';
 
-type MessagePart =
-  | { type: 'text'; text: string }
-  | { type: 'calc'; calc: CalculationBlock; apply?: DeskOp }
-  | { type: 'chip'; label: string; value: string; apply?: DeskOp };
-
-interface Message {
-  role: 'agent' | 'user';
-  parts: MessagePart[];
-}
 
 /** One parked issue’s working set — desk objects + draft + demo progress. */
 interface DrawerCluster {
@@ -134,6 +136,10 @@ const SUGGEST_ALL_ISSUES = 'Show me all open issues';
 const SUGGEST_NEXT = 'Next issue';
 const SUGGEST_PORTFOLIO = 'Do any other reinsurers have an open residual?';
 const SUGGEST_JUST_TELL = 'Don’t change the desk — just tell me the residual %';
+const SUGGEST_POLICIES_EXPIRING = 'Show policies expiring this quarter';
+const SUGGEST_LARGEST_POLICY = 'Open the largest policy and highlight the limit';
+const SUGGEST_GWP_BY_LOB = 'Break down GWP by line of business';
+const SUGGEST_BACK_TO_TOR = 'Go back to the TOR break';
 
 const DEFAULT_DRAFT_BODY =
   'Please review the €40,000 residual on Due for section A - EU on the Q1 2026 statement. Internal tie-out does not reconcile within tolerance (€1). Kindly confirm or provide a corrected bordereaux.';
@@ -153,7 +159,8 @@ function userText(m: Message): string {
 }
 
 function activeSuggestions(): string[] {
-  if (state.deskMode === 'roster') return [SUGGEST_OPEN_TOR];
+  if (state.deskMode === 'roster') return [SUGGEST_OPEN_TOR, SUGGEST_POLICIES_EXPIRING];
+  if (state.deskMode === 'browse') return [SUGGEST_LARGEST_POLICY, SUGGEST_GWP_BY_LOB, SUGGEST_BACK_TO_TOR];
   if (!caseTreatyId()) return [SUGGEST_ALL_ISSUES, SUGGEST_NEXT];
   const d = state.demo;
   const out: string[] = [];
@@ -164,7 +171,7 @@ function activeSuggestions(): string[] {
   else {
     out.push(SUGGEST_ALL_ISSUES, SUGGEST_NEXT);
     if (!d.sawPortfolio) out.push(SUGGEST_PORTFOLIO);
-    else out.push(SUGGEST_JUST_TELL);
+    else out.push(SUGGEST_JUST_TELL, SUGGEST_POLICIES_EXPIRING);
   }
   return out;
 }
@@ -372,7 +379,7 @@ function focusSectionOnDesk(
     : [];
   const insights = state.desk.filter((o): o is InsightDeskObject => o.kind === 'insight');
   const panes = state.desk.filter((o): o is TableDeskObject => o.kind === 'table' && !!o.title);
-  state.desk = [sectionObj, ...tables, ...insights, ...panes];
+  state.desk = [sectionObj, ...tables, ...insights, ...panes, ...genericObjects()];
   state.focusTableId = tables[0]?.id ?? null;
   state.layout = 'stack';
   return sectionObj;
@@ -409,7 +416,7 @@ function addTreatyTableBesideSection(
   const insights = state.desk.filter((o): o is InsightDeskObject => o.kind === 'insight');
   const panes = state.desk.filter((o): o is TableDeskObject => o.kind === 'table' && !!o.title);
   // Only this treaty's case section + its collection table (drop foreign peer sections).
-  state.desk = [caseSection, table, ...insights, ...panes];
+  state.desk = [caseSection, table, ...insights, ...panes, ...genericObjects()];
   state.focusTableId = table.id;
   state.layout = 'stack';
   markDeskScroll();
@@ -485,7 +492,7 @@ function placeResidualInsightBesideSection(): void {
   const otherInsights = state.desk.filter(
     (o): o is InsightDeskObject => o.kind === 'insight' && o.id !== INSIGHT_RESIDUAL_ID,
   );
-  state.desk = [section, insight, ...otherInsights, ...tables, ...panes];
+  state.desk = [section, insight, ...otherInsights, ...tables, ...panes, ...genericObjects()];
   state.layout = 'split';
   markDeskScroll();
 }
@@ -929,9 +936,84 @@ function facetAllows(filters: DimFilterMap, dim: string, value: string, columnOn
   return selected.has(value);
 }
 
-function agentReply(userTextIn: string): void {
+/** Offline replies (no Claude): keyword intents, routed through the same workspace ops. */
+function scriptedReply(userTextIn: string): void {
   const q = userTextIn.trim().toLowerCase();
   state.messages = [...state.messages, msg('user', userTextIn.trim())];
+  const say = (text: string, parts: MessagePart[] = []) => {
+    state.messages = [...state.messages, msg('agent', text, parts)];
+    render();
+  };
+
+  // Policies — same ops, another entity type.
+  const policyOnDesk = state.desk.find((o): o is RecordDeskObject => o.kind === 'record' && o.entityType === 'policy');
+  const listOnDesk = state.desk.find((o): o is ListDeskObject => o.kind === 'list' && o.entityType === 'policy');
+  const policyContext = !caseTreatyId() && (!!policyOnDesk || !!listOnDesk);
+  if (q.includes('draft') && !policyOnDesk && (q.includes('polic') || q.includes('renewal')) && !caseTreatyId()) {
+    say('Open a policy first, then ask for the draft.');
+    return;
+  }
+  if (q.includes('draft') && policyOnDesk && !caseTreatyId()) {
+    const p = dataSource.get('policy', policyOnDesk.entityId)!;
+    const v = p.values;
+    ops.draftMessage(
+      `Renewal for ${p.title} (${p.id}), ${v.product}: the policy expires ${formatValue('policy', 'expiry', v.expiry)}. ` +
+        `Please confirm renewal intent and any changes to the ${formatValue('policy', 'limit', v.limit, p, { compact: true })} limit ` +
+        `or ${formatValue('policy', 'deductible', v.deductible, p, { compact: true })} deductible.`,
+    );
+    say(`Renewal draft for ${p.id} is on the desk — edit if needed, then send.`);
+    return;
+  }
+
+  const wantsOpenOne = q.includes('open') && (q.includes('largest') || q.includes('biggest') || q.includes('top'));
+  if (q.includes('polic') || (q.includes('gwp') && q.includes('line of business')) || (policyContext && wantsOpenOne)) {
+    const wantsBreakdown = q.includes('break') || q.includes('by line');
+
+    if (wantsBreakdown) {
+      ops.addWidget('breakdown', { entity_type: 'policy', measure: 'gwp', agg: 'sum', segment_by: 'lob', filters: [] }, []);
+      say('GWP by line of business is on the desk.');
+      return;
+    }
+    if (wantsOpenOne) {
+      const top = dataSource.list('policy', listOnDesk?.filters ?? [], { field: 'gwp', dir: 'desc' }, 1)[0];
+      if (!top) {
+        say('No policies match the list on the desk.');
+        return;
+      }
+      if (q.includes('limit')) ops.showField('policy', top.id, 'limit');
+      else ops.showEntity('policy', top.id);
+      say(`${top.title} (${top.id}) is the largest by GWP${listOnDesk?.filters.length ? ' in this list' : ''}${q.includes('limit') ? '. Limit highlighted.' : '.'}`);
+      return;
+    }
+
+    // "property policies over $500K, largest first", "policies expiring this quarter"
+    const filters: Filter[] = [];
+    const lob = ['property', 'casualty', 'cyber', 'marine', 'professional'].find((l) => q.includes(l));
+    if (lob) filters.push({ field: 'lob', op: '=', value: lob[0]!.toUpperCase() + lob.slice(1) });
+    const amount = q.match(/(over|above|more than|under|below|less than)\s*\$?\s*([\d.,]+)\s*(k|m|million)?/);
+    if (amount) {
+      const n = Number(amount[2]!.replace(/,/g, '')) * (amount[3] === 'k' ? 1e3 : amount[3] ? 1e6 : 1);
+      const over = ['over', 'above', 'more than'].includes(amount[1]!);
+      filters.push({ field: 'gwp', op: over ? '>' : '<', value: n });
+    }
+    const expiring = q.includes('expir');
+    if (expiring) {
+      filters.push(
+        { field: 'expiry', op: '>=', value: TODAY_ISO },
+        { field: 'expiry', op: '<=', value: '2025-03-31' },
+        { field: 'status', op: '!=', value: 'Cancelled' },
+      );
+    }
+    const sort: Sort = expiring && !q.includes('largest') ? { field: 'expiry', dir: 'asc' } : { field: 'gwp', dir: 'desc' };
+    ops.listEntities('policy', filters, sort);
+    const count = dataSource.list('policy', filters).length;
+    say(
+      expiring
+        ? `${count} policies expire before the end of the quarter.`
+        : `${count} ${count === 1 ? 'policy matches' : 'policies match'}${filters.length ? '' : ' (the whole book)'}, largest first.`,
+    );
+    return;
+  }
 
   const wantsRoster =
     (q.includes('all') && (q.includes('issue') || q.includes('open'))) ||
@@ -945,6 +1027,7 @@ function agentReply(userTextIn: string): void {
   const wantsOpenTor =
     q.includes('open the tor') ||
     q.includes('tor resolve') ||
+    q.includes('tor break') ||
     (q.includes('open') && q.includes('tor'));
 
   if (wantsRoster) {
@@ -957,46 +1040,45 @@ function agentReply(userTextIn: string): void {
   }
   if (wantsOpenTor || (state.deskMode === 'roster' && (q.includes('open') || q.includes('tor')))) {
     const tor = ATTENTION.find((a) => a.id === 'tor-fix')!;
+    const alreadyOpen = state.deskMode === 'focus' && state.caseId === tor.id;
     focusIssue(tor);
-    return;
+    // "Open the TOR break and …": keep going so the follow-up ask is handled too.
+    const alsoAsks = ['residual', '%', 'percent', 'context', 'draft', 'query', 'signed line'].some((k) => q.includes(k));
+    if (!alsoAsks) {
+      if (alreadyOpen) say(`Already on “${tor.title}”.`);
+      return;
+    }
   }
 
   if (state.deskMode === 'roster') {
-    state.messages = [
-      ...state.messages,
-      msg('agent', 'Open an issue from the list, or say which one you want.'),
-    ];
-    render();
+    say('Open an issue from the list, or say which one you want.');
     return;
   }
 
   const tid = caseTreatyId();
 
   if (!tid || !TREATIES[tid]) {
-    state.messages = [
-      ...state.messages,
-      msg('agent', 'This issue has no projected display object yet.'),
-    ];
-    render();
+    say(
+      state.deskMode === 'browse'
+        ? 'Not sure what you need — try one of the suggestions below.'
+        : 'This issue has no projected display object yet.',
+    );
     return;
   }
 
-  const residualCalcPart: MessagePart = {
+  const sectionId = `${tid}/A - EU`;
+  const residualCalcPart = (): MessagePart => ({
     type: 'calc',
-    calc: residualTorCalculation(),
+    calc: dataSource.metric('residual_share', 'section', sectionId).calc,
     apply: { type: 'show-residual-insight' },
-  };
+  });
 
   if (
     (q.includes('just tell') || q.includes("don't change") || q.includes('don’t change')) &&
     (q.includes('residual') || q.includes('%') || q.includes('percent'))
   ) {
     state.demo.sawResidualPct = true;
-    state.messages = [
-      ...state.messages,
-      msg('agent', 'Desk left as-is.', [residualCalcPart]),
-    ];
-    render();
+    say('Desk left as-is.', [residualCalcPart()]);
     return;
   }
 
@@ -1007,23 +1089,11 @@ function agentReply(userTextIn: string): void {
     state.demo.sawResidualPct = true;
     if (primarySection()) {
       patchCaseSection({ highlightDue: true });
+      flashDesk('residual');
     } else {
-      focusSectionOnDesk(tid, 'A - EU', { highlightDue: true, keepTables: true });
+      ops.showField('section', sectionId, 'due');
     }
-    state.flash = 'residual';
-    state.messages = [
-      ...state.messages,
-      msg(
-        'agent',
-        'Material enough to chase (tolerance €1).',
-        [residualCalcPart],
-      ),
-    ];
-    render();
-    window.setTimeout(() => {
-      state.flash = null;
-      render();
-    }, 900);
+    say('Material enough to chase (tolerance €1).', [residualCalcPart()]);
     return;
   }
 
@@ -1034,20 +1104,10 @@ function agentReply(userTextIn: string): void {
     (q.includes('allianz') && (q.includes('residual') || q.includes('open') || q.includes('compare')))
   ) {
     state.demo.sawPortfolio = true;
-    const portfolioChip: MessagePart = {
-      type: 'chip',
-      label: 'Open residuals · panel',
-      value: '1',
-    };
-    state.messages = [
-      ...state.messages,
-      msg(
-        'agent',
-        'Only Torgus has an open residual on your panel right now. Allianz and the others are tied — no matching section assumed.',
-        [portfolioChip],
-      ),
-    ];
-    render();
+    const open = dataSource.list('section', [{ field: 'status', op: '=', value: 'Open' }]);
+    say(`Open sections on your panel: ${open.map((r) => r.title).join(', ')}. Allianz is tied.`, [
+      { type: 'chip', label: 'Open sections · panel', value: String(open.length) },
+    ]);
     return;
   }
 
@@ -1062,68 +1122,442 @@ function agentReply(userTextIn: string): void {
     (q.includes('open too') && q.includes('section'));
 
   if (wantsContext || wantsPeerSections) {
-    state.demo.sawZoomOut = true;
-    addTreatyTableBesideSection(tid, {
-      section: null,
-      tab: 'sections',
-      highlightDue: true,
-      exploredPeers: true,
-    });
-    state.flash = 'section';
-    const reply = wantsContext
-      ? 'Here’s the rest of the treaty around this break — A – EU is the only open section; Due is the outlier.'
-      : 'Added the treaty’s sections under your A – EU card. Only A – EU is Open — the break is localized.';
-    state.messages = [...state.messages, msg('agent', reply)];
-    render();
-    window.setTimeout(() => {
-      state.flash = null;
-      render();
-    }, 900);
+    ops.addWidget('table', { entity_type: 'treaty', entity_id: tid, view: 'sections' }, []);
+    say(
+      wantsContext
+        ? 'Here’s the rest of the treaty around this break — A – EU is the only open section; Due is the outlier.'
+        : 'Added the treaty’s sections under your A – EU card. Only A – EU is Open — the break is localized.',
+    );
     return;
   }
 
   if (q.includes('signed line') && !q.includes('contract')) {
-    const table = requireTreatyTable()!;
-    const enabled = new Set(table.view.enabledViews);
-    enabled.add('signed-lines');
-    patchTableView(
-      table.id,
-      { tab: 'signed-lines', section: null, exploredPeers: true, enabledViews: enabled },
-      'tab',
-    );
-    state.messages = [
-      ...state.messages,
-      msg('agent', "I've turned on the Signed lines view for this treaty."),
-    ];
-    render();
+    ops.addWidget('table', { entity_type: 'treaty', entity_id: tid, view: 'signed-lines' }, []);
+    say("I've turned on the Signed lines view for this treaty.");
     return;
   }
 
   if (q.includes('draft') || q.includes('query')) {
-    state.demo.sawDraft = true;
-    state.draftOpen = true;
-    state.draftSent = false;
-    state.messages = [
-      ...state.messages,
-      msg('agent', 'Draft is ready — edit if needed, then send.'),
-    ];
-    markDeskScroll();
-    render();
+    ops.draftMessage(state.draftBody);
+    say('Draft is ready — edit if needed, then send.');
     return;
   }
 
   if (q.includes('section') && (q.includes('a -') || q.includes('a–') || q.includes('eu'))) {
-    focusSectionOnDesk(tid, 'A - EU', { highlightDue: true, keepTables: true });
-    state.messages = [...state.messages, msg('agent', 'Back on section A – EU.')];
-    render();
+    ops.showField('section', sectionId, 'due');
+    say('Back on section A – EU.');
     return;
   }
 
-  state.messages = [
-    ...state.messages,
-    msg('agent', 'Not sure what you need on this one — try one of the suggestions below.'),
-  ];
+  say('Not sure what you need on this one — try one of the suggestions below.');
+}
+
+// ---------------------------------------------------------------------------
+// Workspace ops — the generic action space. Claude's tools (agent/tools.ts)
+// and the scripted replies both drive the desk through these.
+// ---------------------------------------------------------------------------
+
+function isGeneric(o: DeskObject): o is RecordDeskObject | ListDeskObject | WidgetDeskObject {
+  return o.kind === 'record' || o.kind === 'list' || o.kind === 'widget';
+}
+
+function genericObjects(): (RecordDeskObject | ListDeskObject | WidgetDeskObject)[] {
+  return state.desk.filter(isGeneric);
+}
+
+function flashDesk(kind: string): void {
+  state.flash = kind;
   render();
+  window.setTimeout(() => {
+    state.flash = null;
+    render();
+  }, 900);
+}
+
+/** Leave the roster / park the case, and work on a free desk. */
+function enterBrowse(): void {
+  if (state.deskMode === 'browse') return;
+  if (state.deskMode === 'focus') parkCurrentCluster();
+  clearFocusSurface();
+  state.deskMode = 'browse';
+}
+
+/** Put a treaty's context on screen: its issue's case desk, or a browse desk. */
+function openTreatyContext(treatyId: string): void {
+  if (!TREATIES[treatyId]) throw new Error(`No treaty "${treatyId}".`);
+  const item = ATTENTION.find((a) => a.objectId === treatyId);
+  if (item) {
+    if (!(state.deskMode === 'focus' && state.caseId === item.id)) {
+      parkCurrentCluster();
+      applyFreshFocus(item);
+    }
+    return;
+  }
+  const onDesk = state.desk.some(
+    (o) => (o.kind === 'table' || o.kind === 'section') && o.treatyId === treatyId,
+  );
+  if (!onDesk) {
+    enterBrowse();
+    state.desk = state.desk.filter((o) => o.kind !== 'table' && o.kind !== 'section');
+  }
+}
+
+function splitSectionId(id: string): { treatyId: string; section: string } {
+  const i = id.indexOf('/');
+  if (i < 0) throw new Error(`Section ids look like "tor-qs-2025/A - EU", got "${id}".`);
+  return { treatyId: id.slice(0, i), section: id.slice(i + 1) };
+}
+
+/** Entity types that belong on a treaty case desk; anything else parks the case. */
+const CASE_ENTITY_TYPES = new Set(['treaty', 'section']);
+
+function placeGeneric(obj: RecordDeskObject | ListDeskObject | WidgetDeskObject): void {
+  if (state.deskMode === 'roster') enterBrowse();
+  if (state.deskMode === 'focus' && !CASE_ENTITY_TYPES.has(obj.entityType)) enterBrowse();
+  const rest = state.desk.filter((o) => o.id !== obj.id);
+  state.desk = obj.kind === 'record' ? [obj, ...rest.filter((o) => o.kind !== 'record')] : [...rest, obj];
+  markDeskScroll();
+  flashDesk(obj.id);
+}
+
+function describePanel(o: DeskObject): Record<string, unknown> {
+  if (o.kind === 'table') return { kind: 'table', entity: 'treaty', id: o.treatyId, view: o.view.tab };
+  if (o.kind === 'section') return { kind: 'section', id: `${o.treatyId}/${o.section}`, highlightDue: !!o.highlightDue };
+  if (o.kind === 'insight') return { kind: 'insight', title: o.title };
+  if (o.kind === 'record') return { kind: 'record', entity: o.entityType, id: o.entityId, highlight: o.highlight ?? null };
+  if (o.kind === 'list') return { kind: 'list', entity: o.entityType, filters: o.filters, sort: o.sort ?? null };
+  return { kind: o.widget, entity: o.entityType, title: o.title };
+}
+
+const ops: WorkspaceOps = {
+  deskState: () => ({
+    mode: state.deskMode,
+    openIssue: state.deskMode === 'focus' ? (currentItem()?.title ?? null) : null,
+    panels: state.desk.map(describePanel),
+    draft: state.draftOpen ? (state.draftSent ? 'sent' : 'open') : 'none',
+    parkedInDrawer: state.drawer.length,
+  }),
+
+  showEntity(type, id) {
+    const t = entityType(type);
+    const rec = dataSource.get(type, id);
+    if (!rec) throw new Error(`No ${type} "${id}". Use list_entities to find ids.`);
+    if (t.template === 'issue-case') {
+      focusIssue(ATTENTION.find((a) => a.id === id)!);
+      return `Opened issue: ${rec.title}`;
+    }
+    if (t.template === 'treaty-table') {
+      openTreatyContext(id);
+      if (state.deskMode === 'browse' && !state.desk.some((o) => o.kind === 'table' && o.treatyId === id)) {
+        const table = createTableObject(id);
+        state.desk = [table, ...state.desk];
+        state.focusTableId = table.id;
+      }
+      render();
+      return `Opened treaty ${rec.title}${state.deskMode === 'focus' ? ` (case: ${currentItem()?.title})` : ''}.`;
+    }
+    if (t.template === 'section-card') {
+      const { treatyId, section } = splitSectionId(id);
+      openTreatyContext(treatyId);
+      focusSectionOnDesk(treatyId, section, { highlightDue: false, keepTables: true });
+      flashDesk('residual');
+      return `Section ${rec.title} is on the desk.`;
+    }
+    placeGeneric({ id: `record-${type}-${id}`, kind: 'record', entityType: type, entityId: id });
+    return `Opened ${t.label.toLowerCase()} ${id} (${rec.title}).`;
+  },
+
+  showField(type, id, field) {
+    const t = entityType(type);
+    entityField(type, field);
+    if (t.template === 'section-card') {
+      const { treatyId, section } = splitSectionId(id);
+      if (!dataSource.get(type, id)) throw new Error(`No section "${id}".`);
+      openTreatyContext(treatyId);
+      focusSectionOnDesk(treatyId, section, { highlightDue: field === 'due', keepTables: true });
+      flashDesk('residual');
+      return field === 'due' ? `Highlighted Due on ${id}.` : `Section ${id} is on the desk; only Due can be highlighted on a section.`;
+    }
+    if (t.template !== 'record') {
+      throw new Error(`Fields on ${type} can't be highlighted. Use show_entity, or show_field on a section.`);
+    }
+    if (!dataSource.get(type, id)) throw new Error(`No ${type} "${id}".`);
+    placeGeneric({ id: `record-${type}-${id}`, kind: 'record', entityType: type, entityId: id, highlight: field });
+    return `Highlighted ${field} on ${type} ${id}.`;
+  },
+
+  listEntities(type, filters, sort) {
+    if (type === 'issue' && filters.length === 0) {
+      showRoster({ quiet: true });
+      return 'Attention roster shown.';
+    }
+    placeGeneric({ id: `list-${type}`, kind: 'list', entityType: type, filters, sort });
+    return `${entityType(type).plural} list shown.`;
+  },
+
+  addWidget(kind, cfg, chatParts) {
+    if (kind === 'table') {
+      if (cfg.entity_type !== 'treaty' || !cfg.entity_id) throw new Error('table needs entity_type "treaty" and entity_id.');
+      const treatyId = cfg.entity_id;
+      const view = (cfg.view ?? 'sections') as ViewId;
+      if (!TREATY_VIEW_CATALOG.some((v) => v.id === view)) throw new Error(`Unknown view "${view}".`);
+      openTreatyContext(treatyId);
+      let table = state.desk.find((o): o is TableDeskObject => o.kind === 'table' && !o.title && o.treatyId === treatyId);
+      if (!table) {
+        if (view === 'sections' && primarySection()?.treatyId === treatyId) {
+          table = addTreatyTableBesideSection(treatyId, { section: null, tab: 'sections', highlightDue: true, exploredPeers: true });
+        } else {
+          table = createTableObject(treatyId);
+          state.desk = [...state.desk, table];
+        }
+      }
+      if (view === 'sections') state.demo.sawZoomOut = true;
+      const enabled = new Set(table.view.enabledViews);
+      enabled.add(view);
+      patchTableView(table.id, { tab: view, section: null, exploredPeers: true, enabledViews: enabled }, view === 'sections' ? 'section' : 'tab');
+      markDeskScroll();
+      return `${recipe(view).label} table for ${treatyId} is on the desk.`;
+    }
+
+    if (kind === 'calculation') {
+      if (!cfg.metric || !cfg.entity_type || !cfg.entity_id) throw new Error('calculation needs metric, entity_type and entity_id.');
+      const m = dataSource.metric(cfg.metric, cfg.entity_type, cfg.entity_id);
+      const torResidual = cfg.metric === 'residual_share' && cfg.entity_id === 'tor-qs-2025/A - EU';
+      if (cfg.metric === 'residual_share') state.demo.sawResidualPct = true;
+      if (cfg.placement === 'chat') {
+        chatParts.push({ type: 'calc', calc: m.calc, apply: torResidual ? { type: 'show-residual-insight' } : undefined });
+        return `${m.label} = ${m.value}. Calculation chip attached to your reply.`;
+      }
+      if (torResidual) {
+        openTreatyContext('tor-qs-2025');
+        applyDeskOp({ type: 'show-residual-insight' });
+        return `${m.label} = ${m.value}, pinned beside the section.`;
+      }
+      if (cfg.entity_type === 'section') openTreatyContext(splitSectionId(cfg.entity_id).treatyId);
+      placeGeneric({
+        id: `calc-${cfg.metric}-${cfg.entity_id}`,
+        kind: 'widget',
+        widget: 'calculation',
+        entityType: cfg.entity_type,
+        entityId: cfg.entity_id,
+        metric: cfg.metric,
+        title: `${m.label} · ${cfg.entity_id}`,
+      });
+      return `${m.label} = ${m.value}, on the desk.`;
+    }
+
+    // kpi / breakdown
+    const type = cfg.entity_type;
+    if (!type) throw new Error(`${kind} needs entity_type.`);
+    const agg = cfg.agg ?? (cfg.measure ? 'sum' : 'count');
+    if (kind === 'breakdown' && !cfg.segment_by) throw new Error('breakdown needs segment_by (a dimension field).');
+    const rows = dataSource.aggregate(type, cfg.measure ?? '', agg, cfg.filters ?? [], kind === 'breakdown' ? cfg.segment_by : undefined);
+    const t = entityType(type);
+    const measureLabel = cfg.measure ? (t.fields.find((x) => x.key === cfg.measure)?.label ?? cfg.measure) : t.plural;
+    const segLabel = cfg.segment_by ? (t.fields.find((x) => x.key === cfg.segment_by)?.label ?? cfg.segment_by) : '';
+    const title =
+      cfg.title ??
+      (kind === 'breakdown'
+        ? `${agg === 'count' ? `${t.plural} count` : `${agg === 'avg' ? 'Avg ' : ''}${measureLabel}`} by ${segLabel.toLowerCase()}`
+        : `${agg === 'count' ? `${t.plural} count` : `${agg === 'avg' ? 'Average' : 'Total'} ${measureLabel}`}`);
+    placeGeneric({
+      id: `${kind}-${type}-${cfg.measure ?? 'count'}-${cfg.segment_by ?? 'all'}`,
+      kind: 'widget',
+      widget: kind,
+      entityType: type,
+      title,
+      measure: cfg.measure,
+      agg,
+      segmentBy: cfg.segment_by,
+      filters: cfg.filters ?? [],
+    });
+    return `${title} is on the desk (${rows.length} ${kind === 'breakdown' ? 'groups' : 'value'}).`;
+  },
+
+  setFilter(field, op, value) {
+    const lists = state.desk.filter((o): o is ListDeskObject => o.kind === 'list');
+    const table = primaryTable();
+    const tableField = table ? recipe(table.view.tab).columns.find((c) => c.key === field) : undefined;
+    if (table && tableField && (lists.length === 0 || state.focusTableId === table.id)) {
+      const tab = table.view.tab;
+      if (op === 'clear') {
+        applyDeskOp({ type: 'clear-filters', tableId: table.id });
+        return `Cleared filters on the ${recipe(tab).label} table.`;
+      }
+      if (tableField.role === 'measure') {
+        if (op === '=' || op === '!=' || op === 'contains') throw new Error('Use >, >=, < or <= on a measure.');
+        applyDeskOp({ type: 'set-threshold', viewId: tab, key: field, op, value: Number(value), tableId: table.id });
+        return `Filtered ${recipe(tab).label} to ${tableField.label} ${op} ${value}.`;
+      }
+      if (op !== '=') throw new Error(`Dimension "${field}" on a treaty table takes op "=".`);
+      const cols = new Set(table.view.columnsByView[tab]);
+      cols.add(field);
+      patchTableView(
+        table.id,
+        {
+          columnsByView: { ...table.view.columnsByView, [tab]: cols },
+          filtersByView: { ...table.view.filtersByView, [tab]: { ...table.view.filtersByView[tab], [field]: new Set([String(value)]) } },
+        },
+        field,
+      );
+      return `Filtered ${recipe(tab).label} to ${tableField.label} = ${value}.`;
+    }
+    const list = lists[lists.length - 1];
+    if (!list) throw new Error('There is no list or treaty table on the desk to filter. Call list_entities first.');
+    entityField(list.entityType, field);
+    const others = list.filters.filter((x) => x.field !== field);
+    const filters = op === 'clear' ? others : [...others, { field, op, value: value ?? '' }];
+    placeGeneric({ ...list, filters });
+    return `${entityType(list.entityType).plural} list now has ${dataSource.list(list.entityType, filters).length} rows.`;
+  },
+
+  draftMessage(body) {
+    if (state.deskMode === 'roster') throw new Error('Open an issue or an entity first; drafts sit on the desk.');
+    if (!body.trim()) throw new Error('The draft body is empty.');
+    state.draftBody = body.trim();
+    state.demo.sawDraft = true;
+    state.draftOpen = true;
+    state.draftSent = false;
+    markDeskScroll();
+    render();
+    return 'Draft is on the desk for the user to review and send.';
+  },
+
+  nextIssue() {
+    const keep = state.messages;
+    focusNextIssue();
+    state.messages = keep;
+    render();
+    return `Now on: ${currentItem()?.title ?? 'roster'}`;
+  },
+};
+
+// Dev only: drive the same ops from the console.
+if (import.meta.env.DEV) (window as unknown as { __deskOps: WorkspaceOps }).__deskOps = ops;
+
+// ---------------------------------------------------------------------------
+// Claude-backed chat (agent/claude.ts). Absent outside a Claude artifact,
+// where the scripted replies above keep the prototype working.
+// ---------------------------------------------------------------------------
+
+let claudeSample: SampleFn | null = null;
+let claudeBusy = false;
+let pendingText = '';
+
+let sampleChecked = false;
+loadSample((fn) => {
+  claudeSample = fn;
+  sampleChecked = true;
+  render();
+});
+// Outside a Claude artifact there is no window.claude and the callback never runs.
+if (!(window as unknown as { claude?: unknown }).claude) sampleChecked = true;
+
+function renderChatMode(): string {
+  if (!sampleChecked) return '';
+  return claudeSample
+    ? `<div class="chat-mode is-live">Claude is operating the desk</div>`
+    : `<div class="chat-mode" title="Claude runs only in the published claude.ai artifact">Scripted replies · Claude runs in the artifact</div>`;
+}
+
+function pendingBubble(): string {
+  if (!claudeBusy) return '';
+  return `<div class="bubble agent is-pending"><span class="bubble-text" data-pending-text>${esc(pendingText || 'Thinking…')}</span></div>`;
+}
+
+/** Tools must not leave their own chat messages — the agent's reply is the message. */
+function quietOps(): WorkspaceOps {
+  const wrap =
+    <A extends unknown[], R>(fn: (...args: A) => R) =>
+    (...args: A): R => {
+      const keep = state.messages;
+      try {
+        return fn(...args);
+      } finally {
+        state.messages = keep;
+      }
+    };
+  return Object.fromEntries(
+    Object.entries(ops).map(([k, fn]) => [k, wrap(fn as (...a: unknown[]) => unknown)]),
+  ) as unknown as WorkspaceOps;
+}
+
+/** Log each tool call and its result, so a misfire shows exactly what the agent did. */
+function traced(tools: SampleTool[]): SampleTool[] {
+  return tools.map((t) => ({
+    ...t,
+    execute: (input: Record<string, unknown>) => {
+      try {
+        const out = t.execute(input);
+        console.info('[desk agent] tool', t.name, input, '→', out);
+        return out;
+      } catch (e) {
+        console.warn('[desk agent] tool', t.name, input, '→ error:', (e as Error).message);
+        throw e;
+      }
+    },
+  }));
+}
+
+async function claudeReply(userTextIn: string): Promise<void> {
+  if (!claudeSample || claudeBusy) return;
+  const text = userTextIn.trim();
+  const history: SampleTurn[] = state.messages.slice(-12).map((m) => ({
+    role: m.role === 'user' ? 'user' : 'assistant',
+    content: userText(m) || '(chip)',
+  }));
+  state.messages = [...state.messages, msg('user', text)];
+  claudeBusy = true;
+  pendingText = '';
+  render();
+  const parts: MessagePart[] = [];
+  try {
+    const { text: answer } = await claudeSample(
+      [
+        { role: 'user', content: agentRules(ACTIVE_SCOPE, USER_NAME, TODAY) },
+        ...history,
+        { role: 'user', content: `${text}\n\n[Desk now: ${JSON.stringify(ops.deskState())}]` },
+      ],
+      {
+        cache: false,
+        modelTier: 'quick',
+        tools: traced(buildTools(ACTIVE_SCOPE, quietOps(), parts)),
+        onText: ({ text: t }) => {
+          pendingText = t;
+          const el = app.querySelector('[data-pending-text]');
+          if (el) el.textContent = t;
+        },
+      },
+    );
+    state.messages = [...state.messages, msg('agent', answer.trim(), parts)];
+  } catch (e) {
+    const err = e as SampleError & { message?: string };
+    console.error('[desk agent] sample failed', err.code, err.message, err);
+    if (err.code === 'cancelled') {
+      // keep whatever the tools already did
+    } else if (err.code && PERMANENT_SAMPLE_ERRORS.includes(err.code)) {
+      claudeSample = null;
+      state.messages = state.messages.slice(0, -1);
+      claudeBusy = false;
+      scriptedReply(text);
+      return;
+    } else {
+      const note =
+        err.code === 'rate_limited'
+          ? 'Claude is rate-limited right now. Try again in a moment.'
+          : `That didn’t go through (${err.code ?? 'unknown error'}). Try sending it again.`;
+      state.messages = [...state.messages, msg('agent', err.text ? `${err.text.trim()} …(interrupted)` : note, parts)];
+    }
+  } finally {
+    claudeBusy = false;
+    pendingText = '';
+    render();
+  }
+}
+
+function agentReply(userTextIn: string): void {
+  if (claudeSample) void claudeReply(userTextIn);
+  else scriptedReply(userTextIn);
 }
 
 function sendCompose(): void {
@@ -1373,9 +1807,13 @@ function renderConfirmRemoveModal(): string {
       ? (panel.title ?? treatyFor(panel)?.label ?? 'this panel')
       : panel?.kind === 'section'
         ? `Section: ${panel.section.replace(' - ', ' – ')}`
-        : panel?.kind === 'insight'
+        : panel?.kind === 'insight' || panel?.kind === 'widget'
           ? panel.title
-          : 'this panel';
+          : panel?.kind === 'record'
+            ? `${entityType(panel.entityType).label} ${panel.entityId}`
+            : panel?.kind === 'list'
+              ? `${entityType(panel.entityType).plural} list`
+              : 'this panel';
   return `<div class="modal-backdrop" data-action="close-modal">
     <div class="modal-card modal-card--confirm" data-stop role="dialog" aria-label="Remove panel">
       <div class="modal-head">
@@ -1765,11 +2203,19 @@ function renderSectionDeskObject(sectionObj: SectionDeskObject): string {
 function renderDeskObject(o: DeskObject): string {
   if (o.kind === 'table') return renderTableObject(o);
   if (o.kind === 'section') return renderSectionDeskObject(o);
+  if (isGeneric(o)) return renderGenericObject(o);
   return renderInsightWidget(o, {
     flash: state.flash === 'residual',
     showRemove: true,
     interactiveLinks: true,
   });
+}
+
+function renderGenericObject(o: RecordDeskObject | ListDeskObject | WidgetDeskObject): string {
+  const opts = { flash: state.flash === o.id };
+  if (o.kind === 'record') return renderRecord(o, opts);
+  if (o.kind === 'list') return renderList(o, opts);
+  return renderWidget(o, opts);
 }
 
 function renderDesk(): string {
@@ -1794,13 +2240,16 @@ function renderDesk(): string {
         })
       : '');
 
+  const generic = genericObjects();
+  const recordsHtml = generic.filter((o) => o.kind === 'record').map(renderGenericObject).join('');
+  const genericHtml = generic.filter((o) => o.kind !== 'record').map(renderGenericObject).join('');
   const insightsHtml = otherInsights.map((o) => renderDeskObject(o)).join('');
   const tablesHtml = primaryTables.map((o) => renderTableObject(o)).join('');
   const panesHtml =
     panes.length > 0
       ? `<div class="desk-split-row">${panes.map((o) => renderTableObject(o)).join('')}</div>`
       : '';
-  return `<div class="desk-composition">${focusHtml}${insightsHtml}${tablesHtml}${panesHtml}</div>`;
+  return `<div class="desk-composition">${focusHtml}${recordsHtml}${insightsHtml}${tablesHtml}${genericHtml}${panesHtml}</div>`;
 }
 
 function renderMessage(m: Message): string {
@@ -1899,7 +2348,8 @@ function renderThread(): string {
 
   return `<aside class="chat">
     <div class="chat-panel">
-      <div class="thread-messages">${msgs}</div>
+      ${renderChatMode()}
+      <div class="thread-messages">${msgs}${pendingBubble()}</div>
       ${suggestions ? `<div class="suggestions">${suggestions}</div>` : ''}
     </div>
     ${renderCompose({ variant: 'chat' })}
@@ -1927,6 +2377,12 @@ function renderDeskSurface(): string {
     </div>`;
   }
 
+  if (state.deskMode === 'browse') {
+    const desk = renderDesk();
+    return `${desk || `<p class="home-lead">Nothing on the desk. Ask for a list or an entity.</p>`}
+    ${renderDraftPanel()}`;
+  }
+
   const item = currentItem();
   if (!item) {
     state.deskMode = 'roster';
@@ -1945,6 +2401,11 @@ function renderDeskSurface(): string {
 }
 
 function renderCaseActions(): string {
+  if (state.deskMode === 'browse') {
+    return `<div class="case-actions">
+    <button type="button" class="btn btn-outline btn-outline-bright" data-action="all-issues">All issues</button>
+  </div>`;
+  }
   if (state.deskMode !== 'focus') return '';
   return `<div class="case-actions">
     <button type="button" class="btn btn-outline btn-outline-bright" data-action="all-issues">All issues</button>
@@ -2000,7 +2461,7 @@ function renderApp(): string {
 function render(): void {
   app.innerHTML = renderApp();
   bind();
-  if (pendingDeskScroll && state.deskMode === 'focus') {
+  if (pendingDeskScroll && state.deskMode !== 'roster') {
     pendingDeskScroll = false;
     scrollDeskToLatest();
   }
@@ -2365,6 +2826,16 @@ function bind(): void {
   });
 
   app.querySelector('.modal-card')?.addEventListener('click', (e) => e.stopPropagation());
+
+  app.querySelectorAll<HTMLElement>('[data-entity-open]').forEach((row) => {
+    row.addEventListener('click', () => {
+      try {
+        ops.showEntity(row.dataset.entityOpen!, row.dataset.entityId!);
+      } catch {
+        /* stale row */
+      }
+    });
+  });
 
   app.querySelectorAll<HTMLButtonElement>('[data-suggest]').forEach((btn) => {
     btn.addEventListener('click', () => {

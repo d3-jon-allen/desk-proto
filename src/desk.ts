@@ -5,6 +5,7 @@
 import { defaultViewState, type ViewState } from './data.ts';
 import type { InsightWidget } from './insight.ts';
 import type { ViewId } from './schema.ts';
+import type { Filter, Sort } from './workspace/datasource.ts';
 
 export type { InsightWidget };
 export type InsightDeskObject = InsightWidget;
@@ -49,7 +50,48 @@ export interface SectionDeskObject {
   residualShare?: string;
 }
 
-export type DeskObject = TableDeskObject | SectionDeskObject | InsightWidget;
+/** Generic object-detail (record template) for any entity type. */
+export interface RecordDeskObject {
+  id: string;
+  kind: 'record';
+  entityType: string;
+  entityId: string;
+  /** Field the agent pointed at (show_field). */
+  highlight?: string;
+}
+
+/** Generic filtered list of one entity type. */
+export interface ListDeskObject {
+  id: string;
+  kind: 'list';
+  entityType: string;
+  filters: Filter[];
+  sort?: Sort;
+}
+
+/** Aggregate widget filled by the data source (kpi tile or breakdown bars) or a metric calc. */
+export interface WidgetDeskObject {
+  id: string;
+  kind: 'widget';
+  widget: 'kpi' | 'breakdown' | 'calculation';
+  entityType: string;
+  title: string;
+  measure?: string;
+  agg?: 'sum' | 'count' | 'avg';
+  segmentBy?: string;
+  filters?: Filter[];
+  /** calculation: metric + entity */
+  metric?: string;
+  entityId?: string;
+}
+
+export type DeskObject =
+  | TableDeskObject
+  | SectionDeskObject
+  | InsightWidget
+  | RecordDeskObject
+  | ListDeskObject
+  | WidgetDeskObject;
 
 /** Deterministic mutation applied from chat chips or agent intents. */
 export type DeskOp =
