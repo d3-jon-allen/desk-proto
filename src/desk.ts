@@ -5,7 +5,7 @@
 import { defaultViewState, type ViewState } from './data.ts';
 import type { InsightWidget } from './insight.ts';
 import type { ViewId } from './schema.ts';
-import type { Filter, Sort } from './workspace/datasource.ts';
+import type { Filter, Related, Sort } from './workspace/datasource.ts';
 
 export type { InsightWidget };
 export type InsightDeskObject = InsightWidget;
@@ -67,6 +67,10 @@ export interface ListDeskObject {
   entityType: string;
   filters: Filter[];
   sort?: Sort;
+  /** Only entities joined to this one. */
+  related?: Related;
+  /** Show only the first N rows (after sort). */
+  limit?: number;
 }
 
 /** Aggregate widget filled by the data source (kpi tile or breakdown bars) or a metric calc. */
@@ -80,6 +84,7 @@ export interface WidgetDeskObject {
   agg?: 'sum' | 'count' | 'avg';
   segmentBy?: string;
   filters?: Filter[];
+  related?: Related;
   /** calculation: metric + entity */
   metric?: string;
   entityId?: string;

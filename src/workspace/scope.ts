@@ -14,23 +14,32 @@ export interface Scope {
   label: string;
   entityTypes: string[];
   widgets: WidgetKind[];
-  /** Metric names add_widget('calculation') accepts, with the entity type each needs. */
-  metrics: { name: string; entityType: string; describe: string }[];
+  /** Metric names add_widget('calculation') accepts, with the entity types each works on. */
+  metrics: { name: string; entityTypes: string[]; describe: string }[];
   /** Domain notes added to the agent's standing instructions. */
   rules: string;
 }
 
+const LOSS_RATIO = {
+  name: 'loss_ratio',
+  entityTypes: ['policy', 'member', 'treaty', 'reinsurer'],
+  describe: 'claims incurred ÷ policy GWP across everything joined to the entity',
+};
+
 export const DESK_SCOPE: Scope = {
   id: 'desk',
   label: 'Monitoring desk',
-  entityTypes: ['issue', 'treaty', 'section', 'policy'],
+  entityTypes: ['issue', 'reinsurer', 'treaty', 'section', 'contract', 'member', 'policy', 'claim', 'referral'],
   widgets: ['table', 'calculation', 'kpi', 'breakdown'],
   metrics: [
-    { name: 'residual_share', entityType: 'section', describe: 'Due ÷ ITD on a section' },
-    { name: 'rate_on_line', entityType: 'policy', describe: 'GWP ÷ limit on a policy' },
+    { name: 'residual_share', entityTypes: ['section'], describe: 'Due ÷ ITD on a section' },
+    { name: 'rate_on_line', entityTypes: ['policy'], describe: 'GWP ÷ limit on a policy' },
+    LOSS_RATIO,
   ],
   rules: `- "Residual" is the unreconciled Due amount on a section after the statement tie-out. Tolerance is €1.
 - Issues are the attention list. Opening a treaty that has an issue opens that issue's case desk.
+- Underwriting and reinsurance connect through members: each member's program cedes to one treaty, so policy.treaty and member.treaty lead to treaty.reinsurer. Phrases like "Torgus policies", "claims for this member" or "referrals ceded to Allianz" are joins: use related_to (or a link path filter) rather than a text search.
+- Treaty loss ratios by cedant and section live on contract.lossRatio; underwriting loss ratios come from the loss_ratio metric.
 - The prototype's today is 9 Feb 2025; "this quarter" ends 2025-03-31. Dates are ISO YYYY-MM-DD in filters.`,
 };
 
@@ -38,9 +47,12 @@ export const DESK_SCOPE: Scope = {
 export const UNDERWRITING_SCOPE: Scope = {
   id: 'underwriting',
   label: 'Underwriting',
-  entityTypes: ['policy'],
+  entityTypes: ['member', 'policy', 'claim', 'referral'],
   widgets: ['kpi', 'breakdown', 'calculation'],
-  metrics: [{ name: 'rate_on_line', entityType: 'policy', describe: 'GWP ÷ limit on a policy' }],
+  metrics: [
+    { name: 'rate_on_line', entityTypes: ['policy'], describe: 'GWP ÷ limit on a policy' },
+    { ...LOSS_RATIO, entityTypes: ['policy', 'member'] },
+  ],
   rules: '- The prototype\'s today is 9 Feb 2025. Dates are ISO YYYY-MM-DD in filters.',
 };
 

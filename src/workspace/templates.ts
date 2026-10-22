@@ -1,14 +1,16 @@
 /**
  * Generic templates — object-detail shell, list and aggregate widgets.
  * Zones follow ac-exploration's ObjectDetailShell: breadcrumb, context band
- * of label/value items, actions, body. Every value comes from the data source.
+ * of label/value items, body, plus a "Connected" strip from the join graph.
+ * Every value comes from the data source.
  */
 
 import type { ListDeskObject, RecordDeskObject, WidgetDeskObject } from '../desk.ts';
 import { renderCalculationBlock } from '../insight-render.ts';
 import { esc } from '../util.ts';
-import { dataSource, formatValue, type Filter } from './datasource.ts';
-import { entityType } from './entity.ts';
+import { dataSource, formatValue, type EntityRecord, type Filter, type Related } from './datasource.ts';
+import { entityType, resolveFieldPath } from './entity.ts';
+import { ACTIVE_SCOPE } from './scope.ts';
 
 export interface TemplateOptions {
   flash?: boolean;
@@ -18,11 +20,66 @@ function removeBtn(id: string): string {
   return `<button type="button" class="icon-btn" data-action="request-remove" data-table-id="${esc(id)}" aria-label="Remove panel">✕</button>`;
 }
 
+function pathLabel(type: string, path: string): string {
+  try {
+    const { hops, field } = resolveFieldPath(type, path);
+    return [...hops.map((h) => h.field.label), field.label].join(' · ');
+  } catch {
+    return path;
+  }
+}
+
+/** Display a value at a field path, keeping the record that owns the final field for currency. */
+function cell(rec: EntityRecord, path: string, compact = false): string {
+  return formatValue(rec.type, path, dataSource.value(rec, path), rec, { compact });
+}
+
+/** A link value renders as a button that opens its target entity. */
+function linkedValue(rec: EntityRecord, path: string, compact = false): string {
+  const text = esc(cell(rec, path, compact));
+  let field;
+  try {
+    field = resolveFieldPath(rec.type, path).field;
+  } catch {
+    return text;
+  }
+  const id = dataSource.value(rec, path);
+  if (!field.link || id === undefined || id === '') return text;
+  return `<button type="button" class="link-value" data-entity-open="${esc(field.link)}" data-entity-id="${esc(String(id))}">${text}</button>`;
+}
+
 function filterLabel(type: string, fl: Filter): string {
-  const field = entityType(type).fields.find((x) => x.key === fl.field);
-  const label = field?.label ?? fl.field;
   const value = formatValue(type, fl.field, fl.value);
+  const label = pathLabel(type, fl.field);
   return fl.op === '=' ? `${label}: ${value}` : `${label} ${fl.op} ${value}`;
+}
+
+function relatedLabel(related: Related | undefined): string {
+  if (!related) return '';
+  const rec = dataSource.get(related.type, related.id);
+  return `<span class="pill pill--related">Joined to ${esc(entityType(related.type).label.toLowerCase())}: ${esc(rec?.title ?? related.id)}</span>`;
+}
+
+function renderConnected(rec: EntityRecord): string {
+  const chips = ACTIVE_SCOPE.entityTypes
+    .filter((t) => t !== rec.type && t !== 'issue')
+    .map((t) => {
+      try {
+        const r = dataSource.related(rec.type, rec.id, t);
+        return r.records.length ? { t, n: r.records.length, via: r.path } : null;
+      } catch {
+        return null;
+      }
+    })
+    .filter((x): x is { t: string; n: number; via: string } => !!x)
+    .map(
+      (x) =>
+        `<button type="button" class="connected-chip" data-related-list="${esc(x.t)}" data-related-type="${esc(rec.type)}" data-related-id="${esc(rec.id)}" title="${esc(x.via)}">
+          <span>${esc(entityType(x.t).plural)}</span><span class="connected-count num">${x.n}</span>
+        </button>`,
+    )
+    .join('');
+  return chips ? `<div class="connected"><span class="context-label">Connected</span><div class="connected-chips">${chips}</div></div>` : '';
 }
 
 export function renderRecord(obj: RecordDeskObject, opts: TemplateOptions = {}): string {
@@ -36,16 +93,16 @@ export function renderRecord(obj: RecordDeskObject, opts: TemplateOptions = {}):
       const field = type.fields.find((x) => x.key === k)!;
       return `<div class="context-item${obj.highlight === k ? ' is-highlight' : ''}">
         <span class="context-label">${esc(field.label)}</span>
-        <span class="context-value">${esc(formatValue(type.id, k, rec.values[k], rec))}</span>
+        <span class="context-value">${linkedValue(rec, k)}</span>
       </div>`;
     })
     .join('');
   const kv = type.fields
-    .filter((x) => !(type.contextFields ?? []).includes(x.key) && x.key !== type.titleField)
+    .filter((x) => !(type.contextFields ?? []).includes(x.key) && x.key !== type.titleField && x.key !== 'id')
     .map(
       (x) => `<div class="kv${obj.highlight === x.key ? ' is-highlight' : ''}" data-field="${esc(x.key)}">
         <dt>${esc(x.label)}</dt>
-        <dd class="${x.role === 'measure' ? 'num' : ''}">${esc(formatValue(type.id, x.key, rec.values[x.key], rec))}</dd>
+        <dd class="${x.role === 'measure' ? 'num' : ''}">${linkedValue(rec, x.key)}</dd>
       </div>`,
     )
     .join('');
@@ -59,26 +116,22 @@ export function renderRecord(obj: RecordDeskObject, opts: TemplateOptions = {}):
     </div>
     ${context ? `<div class="context-band">${context}</div>` : ''}
     <dl class="kv-grid">${kv}</dl>
+    ${renderConnected(rec)}
   </section>`;
 }
 
-const LIST_COLUMNS: Record<string, string[]> = {
-  policy: ['policyNumber', 'insured', 'lob', 'status', 'expiry', 'gwp', 'limit'],
-  section: ['reinsurer', 'section', 'status', 'itd', 'due'],
-  treaty: ['reinsurer', 'label', 'period', 'openSections'],
-  issue: ['kind', 'title', 'detail'],
-};
-
 export function renderList(obj: ListDeskObject, opts: TemplateOptions = {}): string {
   const type = entityType(obj.entityType);
-  const rows = dataSource.list(obj.entityType, obj.filters, obj.sort);
-  const keys = LIST_COLUMNS[type.id] ?? type.fields.slice(0, 6).map((x) => x.key);
-  const cols = keys.map((k) => type.fields.find((x) => x.key === k)!).filter(Boolean);
-  const chips = obj.filters
-    .map((fl) => `<span class="pill">${esc(filterLabel(type.id, fl))}</span>`)
-    .join('');
+  const all = dataSource.list(obj.entityType, obj.filters, obj.sort, undefined, obj.related);
+  const rows = obj.limit ? all.slice(0, obj.limit) : all;
+  const cols = type.listColumns.map((path) => {
+    const { field } = resolveFieldPath(type.id, path);
+    return { path, label: path.includes('.') ? pathLabel(type.id, path).split(' · ').pop()! : field.label, measure: field.role === 'measure' };
+  });
+  const chips =
+    relatedLabel(obj.related) + obj.filters.map((fl) => `<span class="pill">${esc(filterLabel(type.id, fl))}</span>`).join('');
   const sortNote = obj.sort
-    ? `<span class="pill">Sorted by ${esc(type.fields.find((x) => x.key === obj.sort!.field)?.label ?? obj.sort.field)} ${obj.sort.dir === 'desc' ? '↓' : '↑'}</span>`
+    ? `<span class="pill">Sorted by ${esc(pathLabel(type.id, obj.sort.field))} ${obj.sort.dir === 'desc' ? '↓' : '↑'}</span>`
     : '';
   const body =
     rows.length === 0
@@ -87,10 +140,7 @@ export function renderList(obj: ListDeskObject, opts: TemplateOptions = {}): str
           .map(
             (r) => `<tr class="is-clickable" data-entity-open="${esc(type.id)}" data-entity-id="${esc(r.id)}">
         ${cols
-          .map(
-            (c) =>
-              `<td${c.role === 'measure' ? ' class="num"' : ''}><span class="cell-text">${esc(formatValue(type.id, c.key, r.values[c.key], r, { compact: true }))}</span></td>`,
-          )
+          .map((c) => `<td${c.measure ? ' class="num"' : ''}><span class="cell-text">${esc(cell(r, c.path, true))}</span></td>`)
           .join('')}
       </tr>`,
           )
@@ -98,14 +148,14 @@ export function renderList(obj: ListDeskObject, opts: TemplateOptions = {}): str
   return `<section class="display-object${opts.flash ? ' agent-touched' : ''}" data-table-id="${esc(obj.id)}">
     <div class="display-head">
       <div>
-        <h3>${esc(type.plural)} <span class="list-count">${rows.length}</span></h3>
+        <h3>${esc(type.plural)} <span class="list-count">${obj.limit && all.length > rows.length ? `${rows.length} of ${all.length}` : rows.length}</span></h3>
         ${chips || sortNote ? `<div class="pills">${chips}${sortNote}</div>` : ''}
       </div>
       <div class="display-head-actions">${removeBtn(obj.id)}</div>
     </div>
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr>${cols.map((c) => `<th${c.role === 'measure' ? ' class="num"' : ''}>${esc(c.label)}</th>`).join('')}</tr></thead>
+        <thead><tr>${cols.map((c) => `<th${c.measure ? ' class="num"' : ''}>${esc(c.label)}</th>`).join('')}</tr></thead>
         <tbody>${body}</tbody>
       </table>
     </div>
@@ -114,17 +164,15 @@ export function renderList(obj: ListDeskObject, opts: TemplateOptions = {}): str
 
 function fmtAgg(type: string, measure: string | undefined, agg: string, n: number): string {
   if (agg === 'count' || !measure) return Math.round(n).toLocaleString('en-US');
+  if (agg === 'avg' && resolveFieldPath(type, measure).field.format === 'pct') return formatValue(type, measure, n);
   return formatValue(type, measure, Math.round(n), undefined, { compact: true });
 }
 
 export function renderWidget(obj: WidgetDeskObject, opts: TemplateOptions = {}): string {
   const flash = opts.flash ? ' agent-touched' : '';
+  const pills = relatedLabel(obj.related) + (obj.filters ?? []).map((fl) => `<span class="pill">${esc(filterLabel(obj.entityType, fl))}</span>`).join('');
   const head = `<div class="display-head">
-      <div><h3>${esc(obj.title)}</h3>${
-        obj.filters?.length
-          ? `<div class="pills">${obj.filters.map((fl) => `<span class="pill">${esc(filterLabel(obj.entityType, fl))}</span>`).join('')}</div>`
-          : ''
-      }</div>
+      <div><h3>${esc(obj.title)}</h3>${pills ? `<div class="pills">${pills}</div>` : ''}</div>
       <div class="display-head-actions">${removeBtn(obj.id)}</div>
     </div>`;
 
@@ -137,22 +185,29 @@ export function renderWidget(obj: WidgetDeskObject, opts: TemplateOptions = {}):
   }
 
   const agg = obj.agg ?? 'sum';
-  const rows = dataSource.aggregate(obj.entityType, obj.measure ?? '', agg, obj.filters ?? [], obj.widget === 'breakdown' ? obj.segmentBy : undefined);
+  const rows = dataSource.aggregate(
+    obj.entityType,
+    obj.measure ?? '',
+    agg,
+    obj.filters ?? [],
+    obj.widget === 'breakdown' ? obj.segmentBy : undefined,
+    obj.related,
+  );
 
   if (obj.widget === 'kpi') {
-    const total = rows.reduce((s, r) => s + r.value, 0);
+    const total = agg === 'avg' && rows[0] ? rows[0].value : rows.reduce((s, r) => s + r.value, 0);
     return `<section class="display-object widget-object${flash}" data-table-id="${esc(obj.id)}">
       ${head}
       <div class="kpi-value num">${esc(fmtAgg(obj.entityType, obj.measure, agg, total))}</div>
     </section>`;
   }
 
-  const max = Math.max(...rows.map((r) => r.value), 1);
+  const max = Math.max(...rows.map((r) => Math.abs(r.value)), 1);
   const bars = rows
     .map(
       (r) => `<div class="bar-row">
-        <span class="bar-label">${esc(r.label)}</span>
-        <span class="bar-track"><span class="bar-fill" style="width:${((r.value / max) * 100).toFixed(1)}%"></span></span>
+        <span class="bar-label" title="${esc(r.label)}">${esc(r.label)}</span>
+        <span class="bar-track"><span class="bar-fill" style="width:${((Math.abs(r.value) / max) * 100).toFixed(1)}%"></span></span>
         <span class="bar-value num">${esc(fmtAgg(obj.entityType, obj.measure, agg, r.value))}</span>
       </div>`,
     )

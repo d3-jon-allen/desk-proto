@@ -2582,3 +2582,55 @@ button {
   color: var(--text);
   border-color: var(--focus);
 }
+
+.link-value {
+  all: unset;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--faint);
+  text-underline-offset: 3px;
+}
+
+.link-value:hover,
+.link-value:focus-visible {
+  text-decoration-color: var(--text);
+}
+
+.connected {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.connected-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.connected-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.25rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.8rem;
+}
+
+.connected-chip:hover,
+.connected-chip:focus-visible {
+  border-color: var(--muted);
+}
+
+.connected-count {
+  color: var(--muted);
+}
+
+.pill--related {
+  border-color: var(--focus);
+}

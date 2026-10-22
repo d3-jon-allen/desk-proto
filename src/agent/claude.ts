@@ -53,11 +53,13 @@ export function agentRules(scope: Scope, userName: string, today: string): strin
   const catalog = scope.entityTypes
     .map((id) => {
       const t = ENTITY_TYPES[id]!;
-      const fields = t.fields.map((f) => `${f.key} (${f.role})`).join(', ');
+      const fields = t.fields
+        .map((f) => (f.link ? `${f.key} (→ ${f.link})` : `${f.key} (${f.role}${f.derived ? ', computed' : ''})`))
+        .join(', ');
       return `- ${t.id}: ${t.describe} Fields: ${fields}.`;
     })
     .join('\n');
-  const metrics = scope.metrics.map((m) => `- ${m.name} on ${m.entityType}: ${m.describe}`).join('\n');
+  const metrics = scope.metrics.map((m) => `- ${m.name} on ${m.entityTypes.join(' / ')}: ${m.describe}`).join('\n');
   return `You are the agent inside a "${scope.label}" workspace prototype. The user is ${userName}; today is ${today}. You operate the workspace for them: the desk shows panels, and you choose which panels show and with what parameters. The data source fills every panel.
 
 How to work:
@@ -68,12 +70,13 @@ How to work:
 - Do exactly the asked action, no extras: "show me X" means a list, not opening the first item; drafting a message adds a draft, not a list.
 - Replies appear in a narrow chat rail. Write one or two plain sentences, no markdown, no lists. Say what you put on the desk or what you found. Don't repeat numbers a chip or widget already shows.
 - draft_message is the only place you write content: a short, factual message for the user to review and send. It never sends anything.
-- If a request is outside your tools, say so briefly and offer the nearest thing you can do.
+- Joins: fields marked "→ type" link to another entity. Use related_to to get entities joined to one entity (the join path is found for you), or a link path like "member.region" in filters, sort and segment_by. get_entity also reports what's connected to an entity. Before saying something isn't in the data, check whether a join gets you there.
+- If a request is outside your tools or the data, say so briefly and offer the nearest thing you can do.
 
 Domain notes:
 ${scope.rules}
 
-Entity types in scope:
+Entity types in scope ("→ type" marks a link):
 ${catalog}
 
 Metrics for add_widget type "calculation":

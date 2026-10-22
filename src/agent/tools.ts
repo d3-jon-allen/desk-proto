@@ -5,7 +5,7 @@
  */
 
 import type { MessagePart } from '../message.ts';
-import { dataSource, type Filter, type FilterOp, type Sort } from '../workspace/datasource.ts';
+import { dataSource, formatValue, type EntityRecord, type Filter, type FilterOp, type Related, type Sort } from '../workspace/datasource.ts';
 import { entityType } from '../workspace/entity.ts';
 import type { Scope, WidgetKind } from '../workspace/scope.ts';
 import type { SampleTool } from './claude.ts';
@@ -19,6 +19,7 @@ export interface WidgetConfigInput {
   agg?: 'sum' | 'count' | 'avg';
   segment_by?: string;
   filters?: Filter[];
+  related?: Related;
   title?: string;
   placement?: 'desk' | 'chat';
 }
@@ -28,7 +29,7 @@ export interface WorkspaceOps {
   deskState(): unknown;
   showEntity(type: string, id: string): string;
   showField(type: string, id: string, field: string): string;
-  listEntities(type: string, filters: Filter[], sort?: Sort): string;
+  listEntities(type: string, filters: Filter[], sort?: Sort, related?: Related, limit?: number): string;
   addWidget(kind: WidgetKind, config: WidgetConfigInput, chatParts: MessagePart[]): string;
   setFilter(field: string, op: FilterOp | 'clear', value?: string | number): string;
   draftMessage(body: string): string;
@@ -62,12 +63,32 @@ function toSort(raw: unknown): Sort | undefined {
   return { field: String(r.field), dir: r.dir === 'asc' ? 'asc' : 'desc' };
 }
 
-/** Small, agent-readable rows: id, title and raw values. */
-function summarize(type: string, filters: Filter[], sort?: Sort, limit = 15): unknown {
-  const all = dataSource.list(type, filters, sort);
+function toRelated(scope: Scope, raw: unknown): Related | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (!r.type || !r.id) return undefined;
+  return { type: requireType(scope, r.type), id: String(r.id) };
+}
+
+/** Agent-readable row: id, title, raw values, and the titles behind link fields. */
+function rowFor(rec: EntityRecord): Record<string, unknown> {
+  const out: Record<string, unknown> = { id: rec.id, title: rec.title };
+  for (const f of entityType(rec.type).fields) {
+    const v = rec.values[f.key];
+    if (v === undefined || v === '') continue;
+    out[f.key] = v;
+    if (f.link) out[`${f.key}_name`] = formatValue(rec.type, f.key, v);
+  }
+  return out;
+}
+
+/** Small, agent-readable result: count, first rows, and the join path when related_to was used. */
+function summarize(type: string, filters: Filter[], sort?: Sort, related?: Related, limit = 15): unknown {
+  const all = dataSource.list(type, filters, sort, undefined, related);
   return {
     count: all.length,
-    rows: all.slice(0, limit).map((r) => ({ id: r.id, title: r.title, ...r.values })),
+    ...(related ? { joinedVia: dataSource.related(related.type, related.id, type).path } : {}),
+    rows: all.slice(0, limit).map(rowFor),
     truncated: all.length > limit,
   };
 }
@@ -76,7 +97,7 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
   const typeEnum = { type: 'string', enum: scope.entityTypes };
   const filterSchema = {
     type: 'array',
-    description: 'Field filters. Dates are ISO YYYY-MM-DD; measures are plain numbers.',
+    description: 'Field filters. field is a field key or a link path like "member.region" or "treaty.reinsurer.name". Dates are ISO YYYY-MM-DD; measures are plain numbers. A link field matches its target id or name.',
     items: {
       type: 'object',
       properties: {
@@ -86,6 +107,12 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
       },
       required: ['field', 'op', 'value'],
     },
+  };
+  const relatedSchema = {
+    type: 'object',
+    description: 'Only entities joined to this one entity. The join path between the two types is found automatically (e.g. policy → treaty → reinsurer).',
+    properties: { type: typeEnum, id: { type: 'string' } },
+    required: ['type', 'id'],
   };
   const sortSchema = {
     type: 'object',
@@ -101,25 +128,37 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
     },
     {
       name: 'get_entity',
-      description: 'Reads one entity\'s values from the data source without changing the desk.',
+      description:
+        'Reads one entity from the data source without changing the desk: its values, the names behind its links, and how many entities of each other type are joined to it (with the join path).',
       inputSchema: { type: 'object', properties: { type: typeEnum, id: { type: 'string' } }, required: ['type', 'id'] },
       execute: (input) => {
         const type = requireType(scope, input.type);
         const rec = dataSource.get(type, String(input.id));
         if (!rec) throw new Error(`No ${type} "${String(input.id)}". Use find_entities to find ids.`);
-        return { id: rec.id, title: rec.title, ...rec.values };
+        const connected: Record<string, { count: number; via: string }> = {};
+        for (const other of scope.entityTypes) {
+          if (other === type || other === 'issue') continue;
+          try {
+            const r = dataSource.related(type, rec.id, other);
+            if (r.records.length) connected[other] = { count: r.records.length, via: r.path };
+          } catch {
+            /* no path */
+          }
+        }
+        return { ...rowFor(rec), connected };
       },
     },
     {
       name: 'find_entities',
       description:
-        'Looks up entities of one type with optional filters and sort, WITHOUT changing the desk. Use it to answer a question or find an id. Returns the count and the first rows.',
+        'Looks up entities of one type with optional filters, sort and related_to, WITHOUT changing the desk. Use it to answer a question or find an id. Returns the count and the first rows.',
       inputSchema: {
         type: 'object',
-        properties: { type: typeEnum, filters: filterSchema, sort: sortSchema },
+        properties: { type: typeEnum, filters: filterSchema, sort: sortSchema, related_to: relatedSchema },
         required: ['type'],
       },
-      execute: (input) => summarize(requireType(scope, input.type), toFilters(input.filters), toSort(input.sort)),
+      execute: (input) =>
+        summarize(requireType(scope, input.type), toFilters(input.filters), toSort(input.sort), toRelated(scope, input.related_to)),
     },
     {
       name: 'list_entities',
@@ -127,15 +166,23 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
         'Shows a filtered, sorted list of one entity type on the desk, replacing any list of that type. Use it when the user asks to see, show or list entities. type "issue" with no filters returns the desk to the attention roster. Returns the count and the first rows.',
       inputSchema: {
         type: 'object',
-        properties: { type: typeEnum, filters: filterSchema, sort: sortSchema },
+        properties: {
+          type: typeEnum,
+          filters: filterSchema,
+          sort: sortSchema,
+          related_to: relatedSchema,
+          limit: { type: 'integer', description: 'Show only the first N rows after sorting, e.g. 5 for "the five newest".' },
+        },
         required: ['type'],
       },
       execute: (input) => {
         const type = requireType(scope, input.type);
+        const limit = Number(input.limit) > 0 ? Math.floor(Number(input.limit)) : undefined;
         const filters = toFilters(input.filters);
         const sort = toSort(input.sort);
-        const result = summarize(type, filters, sort);
-        ops.listEntities(type, filters, sort);
+        const related = toRelated(scope, input.related_to);
+        const result = summarize(type, filters, sort, related, limit ?? 15);
+        ops.listEntities(type, filters, sort, related, limit);
         return result;
       },
     },
@@ -157,7 +204,7 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
     },
     {
       name: 'add_widget',
-      description: `Adds a widget the data source fills. Types: table (a treaty view: entity_type "treaty", entity_id, view sections | signed-lines | contracts | statements); calculation (metric, entity_type, entity_id; placement "chat" attaches it to your reply instead of the desk); kpi (entity_type, measure, agg sum | count | avg, filters); breakdown (kpi plus segment_by, a dimension).`,
+      description: `Adds a widget the data source fills. Types: table (a treaty view: entity_type "treaty", entity_id, view sections | signed-lines | contracts | statements); calculation (metric, entity_type, entity_id; placement "chat" attaches it to your reply instead of the desk); kpi (entity_type, measure, agg sum | count | avg, filters, related_to); breakdown (kpi plus segment_by, a dimension or link path like "member" or "policy.lob"). Metrics: ${scope.metrics.map((m) => `${m.name} (${m.entityTypes.join(', ')})`).join('; ')}.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -170,6 +217,7 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
           agg: { type: 'string', enum: ['sum', 'count', 'avg'] },
           segment_by: { type: 'string' },
           filters: filterSchema,
+          related_to: relatedSchema,
           title: { type: 'string' },
           placement: { type: 'string', enum: ['desk', 'chat'] },
         },
@@ -188,13 +236,17 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
           agg: cfg.agg === 'count' || cfg.agg === 'avg' ? cfg.agg : cfg.agg === 'sum' ? 'sum' : undefined,
           segment_by: cfg.segment_by ? String(cfg.segment_by) : undefined,
           filters: toFilters(cfg.filters),
+          related: toRelated(scope, cfg.related_to),
           title: cfg.title ? String(cfg.title) : undefined,
           placement: cfg.placement === 'chat' ? 'chat' : 'desk',
         };
         if (config.metric) {
           const m = scope.metrics.find((x) => x.name === config.metric);
           if (!m) throw new Error(`Unknown metric "${config.metric}".`);
-          config.entity_type ??= m.entityType;
+          if (!config.entity_type && m.entityTypes.length === 1) config.entity_type = m.entityTypes[0];
+          if (config.entity_type && !m.entityTypes.includes(config.entity_type)) {
+            throw new Error(`${m.name} works on ${m.entityTypes.join(', ')}, not ${config.entity_type}.`);
+          }
         }
         if (config.entity_type) entityType(config.entity_type);
         return ops.addWidget(kind, config, chatParts);

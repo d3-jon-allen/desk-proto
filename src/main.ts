@@ -51,9 +51,9 @@ import { esc } from './util.ts';
 import type { Message, MessagePart } from './message.ts';
 import { PERMANENT_SAMPLE_ERRORS, agentRules, loadSample, type SampleError, type SampleFn, type SampleTool, type SampleTurn } from './agent/claude.ts';
 import { buildTools, type WorkspaceOps } from './agent/tools.ts';
-import { dataSource, formatValue, type Filter, type Sort } from './workspace/datasource.ts';
-import { entityField, entityType } from './workspace/entity.ts';
-import { TODAY_ISO } from './workspace/policies.ts';
+import { dataSource, formatValue, type Filter, type Related, type Sort } from './workspace/datasource.ts';
+import { entityField, entityType, resolveFieldPath } from './workspace/entity.ts';
+import { TODAY_ISO } from './workspace/book.ts';
 import { ACTIVE_SCOPE } from './workspace/scope.ts';
 import { renderList, renderRecord, renderWidget } from './workspace/templates.ts';
 
@@ -945,6 +945,102 @@ function scriptedReply(userTextIn: string): void {
     render();
   };
 
+  // --- Entity intents (generic): resolve what the user points at, then join from it. ---
+  const records = genericObjects().filter((o): o is RecordDeskObject => o.kind === 'record');
+  /** What "this" can mean on the desk: a record (by type word if given), else the case section, else the case treaty. */
+  const deskAnchor = (): Related | null => {
+    const rec = records.find((o) => q.includes(`this ${entityType(o.entityType).label.toLowerCase()}`)) ?? records[0];
+    if (rec) return { type: rec.entityType, id: rec.entityId };
+    const sec = primarySection();
+    if (sec) return { type: 'section', id: `${sec.treatyId}/${sec.section}` };
+    const tid = caseTreatyId();
+    return tid ? { type: 'treaty', id: tid } : null;
+  };
+  const named = [...dataSource.list('reinsurer'), ...dataSource.list('member')].find((r) =>
+    new RegExp(`\\b${r.title.toLowerCase().split(' ')[0]}\\b`).test(q),
+  );
+  let anchor: Related | null = named ? { type: named.type, id: named.id } : q.includes('this') ? deskAnchor() : null;
+  // "the insurer represented in this section" → hop from the desk entity to its reinsurer.
+  if (anchor && !named && /\b(re)?insurer\b/.test(q) && anchor.type !== 'reinsurer') {
+    const re = dataSource.related(anchor.type, anchor.id, 'reinsurer').records[0];
+    if (re) anchor = { type: 'reinsurer', id: re.id };
+  }
+  const titleOf = (r: Related) => dataSource.get(r.type, r.id)?.title ?? r.id;
+  const joinTarget = (
+    [
+      ['claim', 'claims'],
+      ['referral', 'referrals'],
+      ['member', 'members'],
+      ['contract', 'contracts'],
+      ['policy', 'policies'],
+    ] as const
+  ).find(([, word]) => q.includes(word))?.[0];
+
+  // Loss ratio per section → the open treaty's contract lines, averaged by their section.
+  if (q.includes('loss ratio') || /\blr\b/.test(q)) {
+    const treatyId =
+      caseTreatyId() ?? (anchor ? dataSource.related(anchor.type, anchor.id, 'treaty').records[0]?.id : undefined);
+    if (treatyId && (q.includes('section') || q.includes('treaty'))) {
+      const contracts = dataSource.related('treaty', treatyId, 'contract').records;
+      if (contracts.length === 0) {
+        say(`${dataSource.get('treaty', treatyId)!.title} has no contract lines, so there are no loss ratios to show.`);
+        return;
+      }
+      ops.addWidget('breakdown', { entity_type: 'contract', measure: 'lossRatio', agg: 'avg', segment_by: 'section', filters: [], related: { type: 'treaty', id: treatyId } }, []);
+      const focus = primarySection();
+      const hasFocus = focus && contracts.some((c) => c.values.section === focus.section);
+      say(
+        `Average loss ratio by section for ${dataSource.get('treaty', treatyId)!.title} is on the desk, from its ${contracts.length} contract lines.` +
+          (focus && !hasFocus
+            ? ` Contracts use their own section labels, so ${focus.section.replace(' - ', ' – ')} has no loss ratio row of its own.`
+            : ''),
+      );
+      return;
+    }
+    if (anchor && ['policy', 'member', 'treaty', 'reinsurer'].includes(anchor.type)) {
+      const m = dataSource.metric('loss_ratio', anchor.type, anchor.id);
+      say(`Loss ratio for ${titleOf(anchor)}.`, [{ type: 'calc', calc: m.calc }]);
+      return;
+    }
+  }
+
+  // "What can you show me about X" → X's record, which lists everything joined to it.
+  if (anchor && !joinTarget && /\b(about|regarding)\b/.test(q)) {
+    ops.showEntity(anchor.type, anchor.id);
+    const connected = ACTIVE_SCOPE.entityTypes
+      .filter((t) => t !== anchor!.type && t !== 'issue')
+      .map((t) => {
+        try {
+          const n = dataSource.related(anchor!.type, anchor!.id, t).records.length;
+          return n ? `${n} ${(n === 1 ? entityType(t).label : entityType(t).plural).toLowerCase()}` : null;
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    say(`${titleOf(anchor)} is on the desk. Joined to it: ${connected.join(', ')}. Click any of them under Connected to list them.`);
+    return;
+  }
+
+  // Joins: "<plural> for <reinsurer | member | this …>" → list joined through the link graph.
+  if (joinTarget && anchor && anchor.type !== joinTarget) {
+    const dateField = { policy: 'inception', claim: 'reported', referral: 'submitted' }[joinTarget as string];
+    const newest = q.includes('newest') || q.includes('latest') || q.includes('recent');
+    const sort: Sort | undefined = newest && dateField ? { field: dateField, dir: 'desc' } : undefined;
+    const words: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+    const n = q.match(/\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b/)?.[1];
+    const limit = n ? (words[n] ?? Number(n)) : undefined;
+    ops.listEntities(joinTarget, [], sort, anchor, limit);
+    const r = dataSource.related(anchor.type, anchor.id, joinTarget);
+    const plural = entityType(joinTarget).plural.toLowerCase();
+    say(
+      limit && r.records.length > limit
+        ? `The ${limit} ${newest ? 'newest ' : ''}of ${r.records.length} ${plural} joined to ${titleOf(anchor)} (${r.path}).`
+        : `${r.records.length} ${plural} joined to ${titleOf(anchor)} (${r.path}).`,
+    );
+    return;
+  }
+
   // Policies — same ops, another entity type.
   const policyOnDesk = state.desk.find((o): o is RecordDeskObject => o.kind === 'record' && o.entityType === 'policy');
   const listOnDesk = state.desk.find((o): o is ListDeskObject => o.kind === 'list' && o.entityType === 'policy');
@@ -1209,7 +1305,13 @@ function splitSectionId(id: string): { treatyId: string; section: string } {
 }
 
 /** Entity types that belong on a treaty case desk; anything else parks the case. */
-const CASE_ENTITY_TYPES = new Set(['treaty', 'section']);
+const CASE_ENTITY_TYPES = new Set(['treaty', 'section', 'contract']);
+
+/** "member.region" → "Member · Region" (labels along a link path). */
+function fieldPathLabel(type: string, path: string): string {
+  const { hops, field } = resolveFieldPath(type, path);
+  return [...hops.map((h) => h.field.label), field.label].join(' · ');
+}
 
 function placeGeneric(obj: RecordDeskObject | ListDeskObject | WidgetDeskObject): void {
   if (state.deskMode === 'roster') enterBrowse();
@@ -1225,7 +1327,7 @@ function describePanel(o: DeskObject): Record<string, unknown> {
   if (o.kind === 'section') return { kind: 'section', id: `${o.treatyId}/${o.section}`, highlightDue: !!o.highlightDue };
   if (o.kind === 'insight') return { kind: 'insight', title: o.title };
   if (o.kind === 'record') return { kind: 'record', entity: o.entityType, id: o.entityId, highlight: o.highlight ?? null };
-  if (o.kind === 'list') return { kind: 'list', entity: o.entityType, filters: o.filters, sort: o.sort ?? null };
+  if (o.kind === 'list') return { kind: 'list', entity: o.entityType, filters: o.filters, sort: o.sort ?? null, relatedTo: o.related ?? null, limit: o.limit ?? null };
   return { kind: o.widget, entity: o.entityType, title: o.title };
 }
 
@@ -1286,12 +1388,12 @@ const ops: WorkspaceOps = {
     return `Highlighted ${field} on ${type} ${id}.`;
   },
 
-  listEntities(type, filters, sort) {
-    if (type === 'issue' && filters.length === 0) {
+  listEntities(type, filters, sort, related, limit) {
+    if (type === 'issue' && filters.length === 0 && !related) {
       showRoster({ quiet: true });
       return 'Attention roster shown.';
     }
-    placeGeneric({ id: `list-${type}`, kind: 'list', entityType: type, filters, sort });
+    placeGeneric({ id: `list-${type}`, kind: 'list', entityType: type, filters, sort, related, limit });
     return `${entityType(type).plural} list shown.`;
   },
 
@@ -1341,7 +1443,7 @@ const ops: WorkspaceOps = {
         entityType: cfg.entity_type,
         entityId: cfg.entity_id,
         metric: cfg.metric,
-        title: `${m.label} · ${cfg.entity_id}`,
+        title: `${m.label} · ${dataSource.get(cfg.entity_type, cfg.entity_id)?.title ?? cfg.entity_id}`,
       });
       return `${m.label} = ${m.value}, on the desk.`;
     }
@@ -1351,17 +1453,22 @@ const ops: WorkspaceOps = {
     if (!type) throw new Error(`${kind} needs entity_type.`);
     const agg = cfg.agg ?? (cfg.measure ? 'sum' : 'count');
     if (kind === 'breakdown' && !cfg.segment_by) throw new Error('breakdown needs segment_by (a dimension field).');
-    const rows = dataSource.aggregate(type, cfg.measure ?? '', agg, cfg.filters ?? [], kind === 'breakdown' ? cfg.segment_by : undefined);
+    const rows = dataSource.aggregate(type, cfg.measure ?? '', agg, cfg.filters ?? [], kind === 'breakdown' ? cfg.segment_by : undefined, cfg.related);
     const t = entityType(type);
-    const measureLabel = cfg.measure ? (t.fields.find((x) => x.key === cfg.measure)?.label ?? cfg.measure) : t.plural;
-    const segLabel = cfg.segment_by ? (t.fields.find((x) => x.key === cfg.segment_by)?.label ?? cfg.segment_by) : '';
+    // Titles use the last label on a path ("policy.member" → "member"); keep acronyms like GWP.
+    const lastLabel = (path: string) => fieldPathLabel(type, path).split(' · ').pop()!;
+    const lower = (x: string) => (/^[A-Z][a-z]/.test(x) ? x[0]!.toLowerCase() + x.slice(1) : x);
+    const measureLabel = cfg.measure ? lastLabel(cfg.measure) : t.plural;
+    const segLabel = cfg.segment_by ? lastLabel(cfg.segment_by) : '';
+    const relatedTitle = cfg.related ? dataSource.get(cfg.related.type, cfg.related.id)?.title : undefined;
     const title =
       cfg.title ??
       (kind === 'breakdown'
-        ? `${agg === 'count' ? `${t.plural} count` : `${agg === 'avg' ? 'Avg ' : ''}${measureLabel}`} by ${segLabel.toLowerCase()}`
-        : `${agg === 'count' ? `${t.plural} count` : `${agg === 'avg' ? 'Average' : 'Total'} ${measureLabel}`}`);
+        ? `${agg === 'count' ? `${t.plural} count` : agg === 'avg' ? `Average ${lower(measureLabel)}` : measureLabel} by ${lower(segLabel)}`
+        : `${agg === 'count' ? `${t.plural} count` : `${agg === 'avg' ? 'Average' : 'Total'} ${lower(measureLabel)}`}`) +
+      (relatedTitle && !cfg.title ? ` · ${relatedTitle}` : '');
     placeGeneric({
-      id: `${kind}-${type}-${cfg.measure ?? 'count'}-${cfg.segment_by ?? 'all'}`,
+      id: `${kind}-${type}-${cfg.measure ?? 'count'}-${cfg.segment_by ?? 'all'}-${cfg.related?.id ?? 'all'}`,
       kind: 'widget',
       widget: kind,
       entityType: type,
@@ -1370,6 +1477,7 @@ const ops: WorkspaceOps = {
       agg,
       segmentBy: cfg.segment_by,
       filters: cfg.filters ?? [],
+      related: cfg.related,
     });
     return `${title} is on the desk (${rows.length} ${kind === 'breakdown' ? 'groups' : 'value'}).`;
   },
@@ -2827,8 +2935,18 @@ function bind(): void {
 
   app.querySelector('.modal-card')?.addEventListener('click', (e) => e.stopPropagation());
 
+  app.querySelectorAll<HTMLElement>('[data-related-list]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      ops.listEntities(chip.dataset.relatedList!, [], undefined, {
+        type: chip.dataset.relatedType!,
+        id: chip.dataset.relatedId!,
+      });
+    });
+  });
+
   app.querySelectorAll<HTMLElement>('[data-entity-open]').forEach((row) => {
-    row.addEventListener('click', () => {
+    row.addEventListener('click', (e) => {
+      e.stopPropagation();
       try {
         ops.showEntity(row.dataset.entityOpen!, row.dataset.entityId!);
       } catch {
