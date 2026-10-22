@@ -92,6 +92,14 @@
   gap: 2.25rem;
 }
 
+.gallery-main--compact .gallery-top {
+  margin-bottom: 1rem;
+}
+
+.gallery-main--compact .gallery-stories {
+  gap: 1.15rem;
+}
+
 .gallery-story-head h2 {
   margin: 0 0 0.35rem;
   font-size: 1rem;
@@ -105,11 +113,28 @@
   line-height: 1.4;
 }
 
+.gallery-main--compact .gallery-story-head p {
+  margin-bottom: 0.4rem;
+}
+
 .gallery-canvas {
   background: var(--bg);
   border: 1px dashed var(--border);
   border-radius: var(--radius);
   padding: 1rem;
+}
+
+.gallery-main--compact .gallery-canvas {
+  padding: 0.75rem 0.85rem;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.gallery-parts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
 }
 
 .gallery-issue-list {
@@ -121,6 +146,26 @@
   cursor: default;
 }
 
+.gallery-chip-set {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 1rem 1.5rem;
+}
+
+.gallery-chip-variant {
+  min-width: 0;
+}
+
+.gallery-chip-variant-label {
+  margin: 0 0 0.35rem;
+  color: var(--faint);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
 .gallery-chat {
   max-width: 22rem;
   display: flex;
@@ -130,6 +175,11 @@
 
 .gallery-chat .bubble.agent {
   max-width: 100%;
+}
+
+.gallery-main--compact .gallery-canvas:has(.chip-menu) {
+  /* Menu is absolute; keep canvas bottom clear of the next story. */
+  padding-bottom: 0.85rem;
 }
 
 @media (max-width: 48rem) {

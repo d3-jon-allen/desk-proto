@@ -15,6 +15,8 @@ export interface ObjectRenderOptions {
   highlightDue?: boolean;
   /** Show empty-state recovery buttons (inert in gallery). */
   showEmptyActions?: boolean;
+  /** Gallery: render header chrome only (no residual / tabs / table). */
+  headerOnly?: boolean;
 }
 
 function cellClass(role: FieldDef['role'], extra?: string): string | undefined {
@@ -178,6 +180,20 @@ function renderContracts(obj: TreatyObject, view: ViewState, opts: ObjectRenderO
     </div>`;
 }
 
+/** Table / toolbar body only — for embedding under a sub-object head. */
+export function renderObjectTableBody(
+  table: TableDeskObject,
+  obj: TreatyObject,
+  opts: ObjectRenderOptions = {},
+): string {
+  const view = table.view;
+  const tab = view.tab;
+  if (tab === 'sections') return renderSections(obj, view, opts);
+  if (tab === 'signed-lines') return renderSignedLines(obj, view);
+  if (tab === 'contracts') return renderContracts(obj, view, opts);
+  return `<p class="residual">Statements view</p>`;
+}
+
 /** Render an Object desk card for gallery or desk. */
 export function renderObjectWidget(
   table: TableDeskObject,
@@ -191,17 +207,9 @@ export function renderObjectWidget(
   const showSettings = opts.showSettings !== false;
   const showRemove = opts.showRemove === true;
 
-  const tableBody =
-    tab === 'sections'
-      ? renderSections(obj, view, opts)
-      : tab === 'signed-lines'
-        ? renderSignedLines(obj, view)
-        : tab === 'contracts'
-          ? renderContracts(obj, view, opts)
-          : `<p class="residual">Statements view</p>`;
+  const tableBody = renderObjectTableBody(table, obj, opts);
 
-  return `<section class="display-object${table.title ? ' is-pane' : ''}" data-table-id="${esc(table.id)}">
-    <div class="display-head">
+  const header = `<div class="display-head">
       <div>
         <h3>${esc(heading)}</h3>
         ${
@@ -230,7 +238,16 @@ export function renderObjectWidget(
             : ''
         }
       </div>
-    </div>
+    </div>`;
+
+  if (opts.headerOnly) {
+    return `<section class="display-object${table.title ? ' is-pane' : ''}" data-table-id="${esc(table.id)}">
+    ${header}
+  </section>`;
+  }
+
+  return `<section class="display-object${table.title ? ' is-pane' : ''}" data-table-id="${esc(table.id)}">
+    ${header}
     ${
       showChrome
         ? `<div class="residual">
@@ -253,4 +270,33 @@ export function renderObjectWidget(
     }
     ${tableBody}
   </section>`;
+}
+
+/** Isolated object-part fragments for the gallery parts page. */
+export function renderObjectPartThresholdChip(label = 'lossRatio > 10%'): string {
+  return `<span class="threshold-chip">${esc(label)}</span>`;
+}
+
+export function renderObjectPartSectionChip(section: string): string {
+  return `<label class="section-chip"><span class="section-chip-label">${esc(section)}</span></label>`;
+}
+
+export function renderObjectPartViewTabs(
+  tabs: { id: string; label: string; active?: boolean }[],
+): string {
+  return `<div class="view-tabs" role="tablist">
+    ${tabs
+      .map(
+        (t) =>
+          `<button type="button" role="tab" class="view-tab${t.active ? ' active' : ''}" aria-selected="${!!t.active}" disabled>${esc(t.label)}</button>`,
+      )
+      .join('')}
+  </div>`;
+}
+
+export function renderObjectPartParentChip(label: string): string {
+  return `<span class="parent-chip" title="Parent object">
+    <span class="parent-chip-arrow" aria-hidden="true">↑</span>
+    <span class="parent-chip-label">${esc(label)}</span>
+  </span>`;
 }

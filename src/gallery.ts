@@ -1,12 +1,7 @@
 import './style.css';
 import './gallery.css';
-import { renderCalcChip, renderCalcChipInBubble, renderReadoutChip } from './chip-render.ts';
-import {
-  ATTENTION,
-  TREATIES,
-  defaultViewState,
-  type AttentionItem,
-} from './data.ts';
+import { renderCalcChipInBubble, renderReadoutChip } from './chip-render.ts';
+import { ATTENTION, TREATIES, defaultViewState } from './data.ts';
 import {
   cloneViewForTab,
   createSectionObject,
@@ -15,8 +10,6 @@ import {
 } from './desk.ts';
 import {
   commissionTrueUpInsight,
-  lossRatioInsight,
-  premiumCapInsight,
   residualInsightMetrics,
   residualInsightPeers,
   residualInsightTor,
@@ -26,11 +19,18 @@ import {
 } from './insight.ts';
 import { renderInsightWidget } from './insight-render.ts';
 import { renderAttentionCard } from './issue-render.ts';
-import { renderObjectWidget } from './object-render.ts';
+import {
+  renderObjectPartParentChip,
+  renderObjectPartSectionChip,
+  renderObjectPartThresholdChip,
+  renderObjectPartViewTabs,
+  renderObjectTableBody,
+  renderObjectWidget,
+} from './object-render.ts';
 import { renderSectionObject } from './section-render.ts';
 import { esc } from './util.ts';
 
-type GallerySectionId = 'issue' | 'object' | 'insight' | 'chip';
+type GallerySectionId = 'issue' | 'object' | 'object-parts' | 'insight' | 'chip';
 
 interface GalleryStory {
   id: string;
@@ -47,6 +47,7 @@ interface GallerySection {
 }
 
 const TOR = TREATIES['tor-qs-2025']!;
+const SAMPLE_ISSUE = ATTENTION.find((a) => a.id === 'tor-fix')!;
 
 function objectSections(): TableDeskObject {
   const view = defaultViewState('tor-qs-2025');
@@ -64,22 +65,11 @@ function objectEmpty(): TableDeskObject {
   return createTableObject('tor-qs-2025', { id: 'gallery-empty', view });
 }
 
-function objectSignedPane(): TableDeskObject {
+function objectSignedLines(): TableDeskObject {
   return createTableObject('tor-qs-2025', {
     id: 'gallery-signed',
-    title: 'Signed lines',
     view: cloneViewForTab(defaultViewState('tor-qs-2025'), 'signed-lines'),
   });
-}
-
-function objectContractsLr(): TableDeskObject {
-  const view = cloneViewForTab(defaultViewState('tor-qs-2025'), 'contracts');
-  view.columnsByView.contracts = new Set([
-    ...view.columnsByView.contracts,
-    'lossRatio',
-  ]);
-  view.thresholdsByView.contracts = [{ key: 'lossRatio', op: '>', value: 10 }];
-  return createTableObject('tor-qs-2025', { id: 'gallery-contracts-lr', view });
 }
 
 function objectMultiTab(): TableDeskObject {
@@ -93,171 +83,189 @@ function renderInsightStory(widget: InsightWidget): string {
   return renderInsightWidget(widget, { showRemove: false, interactiveLinks: false });
 }
 
-function renderObjectStory(table: TableDeskObject): string {
+function renderObjectStory(table: TableDeskObject, extra?: Parameters<typeof renderObjectWidget>[2]): string {
   return renderObjectWidget(table, TOR, {
     showSettings: true,
-    showRemove: !!table.title,
+    showRemove: false,
     showEmptyActions: true,
+    ...extra,
   });
+}
+
+function sectionRow() {
+  return TOR.sections.find((r) => r.section === 'A - EU')!;
 }
 
 const SECTIONS: GallerySection[] = [
   {
     id: 'issue',
     label: 'Issue',
-    lead: 'Attention home cards — case entry points into a desk object.',
-    stories: ATTENTION.map((item: AttentionItem) => ({
-      id: `issue-${item.id}`,
-      title: KIND_TITLE(item),
-      blurb: item.detail,
-      html: `<div class="gallery-issue-list">${renderAttentionCard(item, { interactive: false })}</div>`,
-    })),
+    lead: 'Attention home card — kind rail, copy, and open affordance.',
+    stories: [
+      {
+        id: 'issue-default',
+        title: 'Default',
+        blurb: 'Kind label + title/detail + open arrow.',
+        html: `<div class="gallery-issue-list">${renderAttentionCard(SAMPLE_ISSUE, { interactive: false })}</div>`,
+      },
+      {
+        id: 'issue-no-kind',
+        title: 'No kind rail',
+        blurb: 'Same card without the kind column (wait / untyped).',
+        html: `<div class="gallery-issue-list">${renderAttentionCard(
+          { ...SAMPLE_ISSUE, id: 'issue-no-kind', kind: 'wait', title: 'Grouped wait items' },
+          { interactive: false },
+        )}</div>`,
+      },
+    ],
   },
   {
     id: 'object',
     label: 'Object',
-    lead: 'Entity-tethered cards — section focus (light) or treaty table (collection).',
+    lead: 'Top-level entity vs sub-object — parent chip is what marks the scope step-down.',
     stories: [
       {
-        id: 'object-section-focus',
-        title: 'Section focus',
-        blurb: 'Case pin — treaty becomes tags; measures as a strip.',
-        html: (() => {
-          const sectionObj = createSectionObject('tor-qs-2025', 'A - EU', {
-            highlightDue: true,
-          });
-          const row = TOR.sections.find((r) => r.section === 'A - EU')!;
-          return renderSectionObject(sectionObj, TOR, row);
-        })(),
-      },
-      {
-        id: 'object-section-and-table',
-        title: 'Section + treaty table',
-        blurb: 'Scope check — case card kept, collection added underneath.',
-        html: (() => {
-          const sectionObj = createSectionObject('tor-qs-2025', 'A - EU', {
-            highlightDue: true,
-          });
-          const row = TOR.sections.find((r) => r.section === 'A - EU')!;
-          return `<div class="desk-composition" style="display:flex;flex-direction:column;gap:1rem">
-            ${renderSectionObject(sectionObj, TOR, row)}
-            ${renderObjectStory(objectSections())}
-          </div>`;
-        })(),
-      },
-      {
-        id: 'object-sections',
-        title: 'Treaty · sections table',
-        blurb: 'Collection frame alone — full chrome, Due emphasized.',
+        id: 'object-top',
+        title: 'Top-level · table',
+        blurb: 'Entity card with treaty chrome and a collection table.',
         html: renderObjectStory(objectSections()),
       },
       {
-        id: 'object-empty',
-        title: 'Empty state',
-        blurb: 'Open-only + pin away from A – EU — recovery actions.',
-        html: renderObjectStory(objectEmpty()),
-      },
-      {
-        id: 'object-pane',
-        title: 'Split pane · Signed lines',
-        blurb: 'Titled pane (side-by-side layout); no treaty chrome.',
-        html: renderObjectStory(objectSignedPane()),
-      },
-      {
-        id: 'object-threshold',
-        title: 'Contracts · LR threshold',
-        blurb: 'Measure threshold chip + filtered rows.',
-        html: renderObjectStory(objectContractsLr()),
-      },
-      {
         id: 'object-tabs',
-        title: 'Multi-tab',
-        blurb: 'Several recipes enabled on one object.',
+        title: 'Top-level · multi-tab',
+        blurb: 'Same top-level object with several recipes enabled.',
         html: renderObjectStory(objectMultiTab()),
+      },
+      {
+        id: 'object-empty',
+        title: 'Header only',
+        blurb: 'Top-level chrome with no body — useful when the surface is empty.',
+        html: renderObjectStory(objectEmpty(), { headerOnly: true }),
+      },
+      {
+        id: 'object-sub',
+        title: 'Sub-object',
+        blurb: 'Scoped under a parent — upward chip situates it without full treaty chrome.',
+        html: renderSectionObject(
+          createSectionObject('tor-qs-2025', 'A - EU', { highlightDue: true }),
+          TOR,
+          sectionRow(),
+        ),
+      },
+      {
+        id: 'object-sub-table',
+        title: 'Sub-object · table',
+        blurb: 'Same sub-object frame; body is a full table instead of a measure strip.',
+        html: renderSectionObject(
+          createSectionObject('tor-qs-2025', 'A - EU', { highlightDue: true }),
+          TOR,
+          sectionRow(),
+          { bodyHtml: renderObjectTableBody(objectSignedLines(), TOR) },
+        ),
+      },
+    ],
+  },
+  {
+    id: 'object-parts',
+    label: 'Object parts',
+    lead: 'Inner pieces of the object card — chips, tabs, and other chrome fragments.',
+    stories: [
+      {
+        id: 'part-parent-chip',
+        title: 'Parent chip',
+        blurb: 'Upward context link on a sub-object.',
+        html: `<div class="gallery-parts">${renderObjectPartParentChip(TOR.label)}</div>`,
+      },
+      {
+        id: 'part-section-chip',
+        title: 'Section chip',
+        blurb: 'Scoped section filter in the table toolbar.',
+        html: `<div class="gallery-parts">${renderObjectPartSectionChip('A - EU')}</div>`,
+      },
+      {
+        id: 'part-threshold-chip',
+        title: 'Threshold chip',
+        blurb: 'Measure threshold applied as a filter chip.',
+        html: `<div class="gallery-parts">${renderObjectPartThresholdChip('lossRatio > 10%')}</div>`,
+      },
+      {
+        id: 'part-view-tabs',
+        title: 'View tabs',
+        blurb: 'Recipe switcher on a top-level object.',
+        html: `<div class="gallery-parts">${renderObjectPartViewTabs([
+          { id: 'sections', label: 'Sections', active: true },
+          { id: 'signed-lines', label: 'Signed lines' },
+          { id: 'contracts', label: 'Contracts' },
+        ])}</div>`,
       },
     ],
   },
   {
     id: 'insight',
     label: 'Insight',
-    lead: 'Derived answer card — equation / metrics in structure, not prose.',
+    lead: 'Derived answer card — block types and subject layout, not scenario copy.',
     stories: [
       {
-        id: 'insight-residual',
-        title: 'Residual / ITD',
-        blurb: 'Pin from residual % chip — single subject, half-width card.',
+        id: 'insight-calc',
+        title: 'Calculation',
+        blurb: 'Single subject · equation block.',
         html: renderInsightStory(residualInsightTor()),
       },
       {
-        id: 'insight-peers',
-        title: 'Residual vs peers',
-        blurb: 'Allianz compare — subjects side-by-side.',
-        html: renderInsightStory(residualInsightPeers()),
-      },
-      {
         id: 'insight-metrics',
-        title: 'Metrics only',
-        blurb: 'Key numbers without a formula.',
+        title: 'Metrics',
+        blurb: 'Single subject · metrics strip (no formula).',
         html: renderInsightStory(residualInsightMetrics()),
       },
       {
-        id: 'insight-lr',
-        title: 'Loss ratio',
-        blurb: 'Contracts / threshold scenario shape.',
-        html: renderInsightStory(lossRatioInsight()),
-      },
-      {
-        id: 'insight-commission',
-        title: 'Commission true-up',
-        blurb: 'ART review scenario — delta calc.',
+        id: 'insight-calc-metrics',
+        title: 'Calculation + metrics',
+        blurb: 'One subject with both block types stacked.',
         html: renderInsightStory(commissionTrueUpInsight()),
       },
       {
-        id: 'insight-cap',
-        title: 'Premium / cap',
-        blurb: 'PET watch scenario.',
-        html: renderInsightStory(premiumCapInsight()),
+        id: 'insight-peers',
+        title: 'Subjects split',
+        blurb: 'Two subjects side-by-side (`subjects-split` layout).',
+        html: renderInsightStory(residualInsightPeers()),
       },
     ],
   },
   {
     id: 'chip',
     label: 'Readout chip',
-    lead: 'Chat calculation chip — pin to the desk via Add to desk.',
+    lead: 'Chat chips — layout and chrome, not the numbers inside.',
     stories: [
       {
-        id: 'chip-residual',
-        title: 'Residual metrics',
-        blurb: 'Due ÷ ITD = Share — single chip, no separate summary.',
-        html: `<div class="gallery-chat">
-          ${renderCalcChipInBubble(
-            'Material enough to chase (tolerance €1).',
-            residualTorCalculation(),
-          )}
+        id: 'chip-calc-bubble',
+        title: 'Calc in bubble',
+        blurb: 'Row equation inside an agent bubble — default and menu-open states.',
+        html: `<div class="gallery-chip-set">
+          <div class="gallery-chip-variant">
+            <p class="gallery-chip-variant-label">Default</p>
+            <div class="gallery-chat">
+              ${renderCalcChipInBubble(
+                'Material enough to chase (tolerance €1).',
+                residualTorCalculation(),
+              )}
+            </div>
+          </div>
+          <div class="gallery-chip-variant">
+            <p class="gallery-chip-variant-label">Menu open</p>
+            <div class="gallery-chat">
+              ${renderCalcChipInBubble(
+                'Residual / ITD for Torgus on A – EU.',
+                residualTorCalculation(),
+                { menuOpen: true },
+              )}
+            </div>
+          </div>
         </div>`,
       },
       {
-        id: 'chip-residual-menu',
-        title: 'Menu open',
-        blurb: 'Add to desk from the calculation chip.',
-        html: `<div class="gallery-chat">
-          ${renderCalcChipInBubble(
-            'Residual / ITD for Torgus on A – EU.',
-            residualTorCalculation(),
-            { menuOpen: true },
-          )}
-        </div>`,
-      },
-      {
-        id: 'chip-alone',
-        title: 'Chip only',
-        blurb: 'Without bubble chrome.',
-        html: renderCalcChip(residualTorCalculation()),
-      },
-      {
-        id: 'chip-itd-sum',
-        title: 'ITD sum',
-        blurb: 'Stacked addends → Total ITD (Residual metrics-1).',
+        id: 'chip-sum',
+        title: 'Sum layout',
+        blurb: 'Stacked addends → total (`layout: sum`).',
         html: `<div class="gallery-chat">
           ${renderCalcChipInBubble(
             'Section ITD across the five open lines rolls up to 6.20M.',
@@ -266,18 +274,14 @@ const SECTIONS: GallerySection[] = [
         </div>`,
       },
       {
-        id: 'chip-filter',
-        title: 'Simple value chip',
-        blurb: 'Label + value for filters and short facts.',
+        id: 'chip-value',
+        title: 'Label + value',
+        blurb: 'Simple readout chip (not a calculation).',
         html: renderReadoutChip({ label: 'Filter', value: 'LR > 10%' }),
       },
     ],
   },
 ];
-
-function KIND_TITLE(item: AttentionItem): string {
-  return `${item.kind} · ${item.title}`;
-}
 
 function activeSectionId(): GallerySectionId {
   const hash = (location.hash || '#issue').replace(/^#/, '').split('/')[0];
@@ -307,7 +311,7 @@ function renderStory(story: GalleryStory): string {
 }
 
 function renderSection(section: GallerySection): string {
-  return `<div class="gallery-main">
+  return `<div class="gallery-main${section.id === 'chip' ? ' gallery-main--compact' : ''}">
     <header class="gallery-top">
       <h1>${esc(section.label)}</h1>
       <p class="gallery-lead">${esc(section.lead)}</p>

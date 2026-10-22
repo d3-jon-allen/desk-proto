@@ -6,6 +6,11 @@ export interface SectionRenderOptions {
   /** Flash / agent-touched state. */
   flash?: boolean;
   showRemove?: boolean;
+  /**
+   * Optional body under the sub-object head.
+   * Default is the measure strip; pass markup for a table (or other) body.
+   */
+  bodyHtml?: string;
 }
 
 function displaySectionName(section: string): string {
@@ -27,7 +32,10 @@ function measure(
   </div>`;
 }
 
-/** Light section-focus card — treaty as tags, one record’s measures (no derived share). */
+/**
+ * Sub-object card — scoped under a parent entity.
+ * Parent context is a single upward chip (not full treaty chrome).
+ */
 export function renderSectionObject(
   sectionObj: SectionDeskObject,
   treaty: TreatyObject,
@@ -40,18 +48,9 @@ export function renderSectionObject(
     ? `<button type="button" class="icon-btn" data-action="request-remove" data-table-id="${esc(sectionObj.id)}" aria-label="Remove">✕</button>`
     : '';
 
-  return `<section class="section-object${flash}" data-section-id="${esc(sectionObj.id)}" data-table-id="${esc(sectionObj.id)}">
-    <div class="section-object-head">
-      <div>
-        <h3>Section: ${esc(displaySectionName(row.section))}</h3>
-        <div class="pills">
-          <span class="pill">${esc(treaty.label)}</span>
-          <span class="pill">Signed line <span class="pill--num">${esc(treaty.signedLineBlended)}</span></span>
-        </div>
-      </div>
-      ${remove ? `<div class="display-head-actions">${remove}</div>` : ''}
-    </div>
-    <div class="section-measures" role="group" aria-label="Section measures">
+  const body =
+    opts.bodyHtml ??
+    `<div class="section-measures" role="group" aria-label="Section measures">
       ${measure('Status', row.status)}
       ${measure('ITD', row.itd, { numeric: true })}
       ${measure('Previously reported', row.previous, { numeric: true })}
@@ -59,6 +58,21 @@ export function renderSectionObject(
         numeric: true,
         emphasis: highlightDue && row.due !== '0',
       })}
+    </div>`;
+
+  return `<section class="section-object${flash}" data-section-id="${esc(sectionObj.id)}" data-table-id="${esc(sectionObj.id)}">
+    <div class="section-object-head">
+      <div>
+        <h3>Section: ${esc(displaySectionName(row.section))}</h3>
+        <div class="section-object-meta">
+          <span class="parent-chip" title="Parent object">
+            <span class="parent-chip-arrow" aria-hidden="true">↑</span>
+            <span class="parent-chip-label">${esc(treaty.label)}</span>
+          </span>
+        </div>
+      </div>
+      ${remove ? `<div class="display-head-actions">${remove}</div>` : ''}
     </div>
+    ${body}
   </section>`;
 }
