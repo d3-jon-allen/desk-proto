@@ -45,6 +45,12 @@ export interface PolicyRow {
   limit: number;
   deductible: number;
   tiv: number;
+  /** New business, or a renewal of an earlier term. */
+  premiumType: 'New business' | 'Renewal';
+  /** What happened at expiry: renewed into a new term, lost, or not yet due. */
+  renewalOutcome: 'Renewed' | 'Lost' | 'Pending';
+  /** Link → the term this one renewed (prior policy number), if any. */
+  renewalOf: string;
 }
 
 export interface ClaimRow {
@@ -145,37 +151,69 @@ const rand = mulberry32(42);
 const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)]!;
 const insuredName = () => `${pick(INSURED_A)} ${pick(INSURED_B)}`;
 
-function generatePolicies(count: number): PolicyRow[] {
+/**
+ * Two years of terms: first terms incept Feb 2023 – Jan 2024 (some new business,
+ * some renewals of older history); ~78% renew into a second term at expiry, the
+ * rest are lost. New business keeps arriving Feb 2024 – Jan 2025. Mirrors the
+ * new / retained / lost premium mechanics of ac-exploration's generate-policies.
+ */
+function generatePolicies(firstTerms: number, newBusiness: number): PolicyRow[] {
   const lobs = Object.keys(PRODUCTS);
   const out: PolicyRow[] = [];
-  for (let i = 0; i < count; i++) {
-    const member = pick(MEMBERS);
-    const lob = pick(lobs);
-    const inception = addDays('2024-02-01', Math.floor(rand() * 365));
-    const expiry = addYear(inception);
-    const limit = pick(LIMITS);
-    // Rate on line 0.8%–6% of limit, rounded to $1K.
-    const gwp = Math.round((limit * (0.008 + rand() * 0.052)) / 1000) * 1000;
+  let seq = 0;
+  const statusFor = (expiry: string, cancelled: boolean): PolicyStatus => {
     const toExpiry = daysBetween(TODAY_ISO, expiry);
-    const status: PolicyStatus =
-      rand() < 0.06 ? 'Cancelled' : toExpiry < 0 ? 'Expired' : toExpiry <= 60 ? 'Pending renewal' : 'Active';
-    out.push({
-      policyNumber: `PL-${24100 + i * 7}`,
-      insured: insuredName(),
+    return cancelled ? 'Cancelled' : toExpiry < 0 ? 'Expired' : toExpiry <= 60 ? 'Pending renewal' : 'Active';
+  };
+  const term = (opts: { inception: string; premiumType: PolicyRow['premiumType']; prior?: PolicyRow }): PolicyRow => {
+    const prior = opts.prior;
+    const member = prior ? MEMBERS.find((m) => m.id === prior.member)! : pick(MEMBERS);
+    const lob = prior?.lob ?? pick(lobs);
+    const limit = prior?.limit ?? pick(LIMITS);
+    // Rate on line 0.8%–6% of limit; renewals move -10% … +15% on the prior term.
+    const gwp = prior
+      ? Math.round((prior.gwp * (0.9 + rand() * 0.25)) / 1000) * 1000
+      : Math.round((limit * (0.008 + rand() * 0.052)) / 1000) * 1000;
+    const expiry = addYear(opts.inception);
+    const cancelled = rand() < 0.04;
+    return {
+      policyNumber: `PL-${24100 + seq++ * 7}`,
+      insured: prior?.insured ?? insuredName(),
       member: member.id,
       treaty: member.treaty,
-      program: pick(member.programs.split(', ')),
-      product: pick(PRODUCTS[lob]!),
+      program: prior?.program ?? pick(member.programs.split(', ')),
+      product: prior?.product ?? pick(PRODUCTS[lob]!),
       lob,
-      state: pick(STATES),
-      status,
-      inception,
+      state: prior?.state ?? pick(STATES),
+      status: statusFor(expiry, cancelled),
+      inception: opts.inception,
       expiry,
       gwp,
       limit,
-      deductible: pick([10_000, 25_000, 50_000, 100_000]),
+      deductible: prior?.deductible ?? pick([10_000, 25_000, 50_000, 100_000]),
       tiv: lob === 'Property' || lob === 'Marine' ? Math.round((limit * (1.5 + rand() * 3)) / 1000) * 1000 : 0,
+      premiumType: opts.premiumType,
+      renewalOutcome: 'Pending',
+      renewalOf: prior?.policyNumber ?? '',
+    };
+  };
+
+  for (let i = 0; i < firstTerms; i++) {
+    const first = term({
+      inception: addDays('2023-02-01', Math.floor(rand() * 365)),
+      premiumType: rand() < 0.3 ? 'New business' : 'Renewal',
     });
+    out.push(first);
+    if (first.status === 'Cancelled') continue;
+    if (rand() < 0.78) {
+      first.renewalOutcome = 'Renewed';
+      out.push(term({ inception: first.expiry, premiumType: 'Renewal', prior: first }));
+    } else {
+      first.renewalOutcome = 'Lost';
+    }
+  }
+  for (let i = 0; i < newBusiness; i++) {
+    out.push(term({ inception: addDays('2024-02-01', Math.floor(rand() * 365)), premiumType: 'New business' }));
   }
   return out;
 }
@@ -242,6 +280,6 @@ function generateReferrals(policies: PolicyRow[], count: number): ReferralRow[] 
   return out;
 }
 
-export const POLICIES: PolicyRow[] = generatePolicies(80);
-export const CLAIMS: ClaimRow[] = generateClaims(POLICIES, 70);
+export const POLICIES: PolicyRow[] = generatePolicies(90, 55);
+export const CLAIMS: ClaimRow[] = generateClaims(POLICIES, 150);
 export const REFERRALS: ReferralRow[] = generateReferrals(POLICIES, 28);

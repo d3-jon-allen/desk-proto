@@ -10,7 +10,12 @@ import { renderCalculationBlock } from '../insight-render.ts';
 import { esc } from '../util.ts';
 import { dataSource, formatValue, type EntityRecord, type Filter, type Related } from './datasource.ts';
 import { entityType, resolveFieldPath } from './entity.ts';
+import { renderPremiumBands, renderRetention, renderTrend } from './charts.ts';
+import { monthLabel, premiumBands, retention, trend, windowOf, type TrendMeasure } from './ledger.ts';
 import { ACTIVE_SCOPE } from './scope.ts';
+
+/** Lists page at this many rows. */
+export const LIST_PAGE_SIZE = 20;
 
 export interface TemplateOptions {
   flash?: boolean;
@@ -123,7 +128,10 @@ export function renderRecord(obj: RecordDeskObject, opts: TemplateOptions = {}):
 export function renderList(obj: ListDeskObject, opts: TemplateOptions = {}): string {
   const type = entityType(obj.entityType);
   const all = dataSource.list(obj.entityType, obj.filters, obj.sort, undefined, obj.related);
-  const rows = obj.limit ? all.slice(0, obj.limit) : all;
+  const shown = obj.limit ? all.slice(0, obj.limit) : all;
+  const pages = Math.max(1, Math.ceil(shown.length / LIST_PAGE_SIZE));
+  const page = Math.min(Math.max(obj.page ?? 0, 0), pages - 1);
+  const rows = shown.slice(page * LIST_PAGE_SIZE, (page + 1) * LIST_PAGE_SIZE);
   const cols = type.listColumns.map((path) => {
     const { field } = resolveFieldPath(type.id, path);
     return { path, label: path.includes('.') ? pathLabel(type.id, path).split(' · ').pop()! : field.label, measure: field.role === 'measure' };
@@ -148,7 +156,7 @@ export function renderList(obj: ListDeskObject, opts: TemplateOptions = {}): str
   return `<section class="display-object${opts.flash ? ' agent-touched' : ''}" data-table-id="${esc(obj.id)}">
     <div class="display-head">
       <div>
-        <h3>${esc(type.plural)} <span class="list-count">${obj.limit && all.length > rows.length ? `${rows.length} of ${all.length}` : rows.length}</span></h3>
+        <h3>${esc(type.plural)} <span class="list-count">${obj.limit && all.length > shown.length ? `${shown.length} of ${all.length}` : shown.length}</span></h3>
         ${chips || sortNote ? `<div class="pills">${chips}${sortNote}</div>` : ''}
       </div>
       <div class="display-head-actions">${removeBtn(obj.id)}</div>
@@ -159,6 +167,15 @@ export function renderList(obj: ListDeskObject, opts: TemplateOptions = {}): str
         <tbody>${body}</tbody>
       </table>
     </div>
+    ${
+      pages > 1
+        ? `<div class="list-pager">
+      <span class="list-pager-range num">${page * LIST_PAGE_SIZE + 1}–${page * LIST_PAGE_SIZE + rows.length} of ${shown.length}</span>
+      <button type="button" class="btn btn-outline" data-list-page="${esc(obj.id)}" data-page="${page - 1}" ${page === 0 ? 'disabled' : ''} aria-label="Previous page">Previous</button>
+      <button type="button" class="btn btn-outline" data-list-page="${esc(obj.id)}" data-page="${page + 1}" ${page >= pages - 1 ? 'disabled' : ''} aria-label="Next page">Next</button>
+    </div>`
+        : ''
+    }
   </section>`;
 }
 
@@ -176,11 +193,35 @@ export function renderWidget(obj: WidgetDeskObject, opts: TemplateOptions = {}):
       <div class="display-head-actions">${removeBtn(obj.id)}</div>
     </div>`;
 
+  if (obj.widget === 'trend' || obj.widget === 'retention' || obj.widget === 'distribution') {
+    const scope = { filters: obj.filters ?? [], related: obj.related, from: obj.from, to: obj.to };
+    const months = windowOf(scope);
+    const span = `${monthLabel(months[0]!, true)} – ${monthLabel(months[months.length - 1]!, true)}`;
+    let chart: string;
+    let note: string;
+    if (obj.widget === 'trend') {
+      chart = renderTrend(trend(obj.measure as TrendMeasure, { ...scope, segmentBy: obj.segmentBy, cumulative: obj.cumulative }), obj.title);
+      note = `${span} · ${obj.cumulative ? 'cumulative' : 'by month'}`;
+    } else if (obj.widget === 'retention') {
+      chart = renderRetention(retention(scope), obj.title);
+      note = `${span} · new and retained by inception month, lost at expiry`;
+    } else {
+      const { asOf, bands } = premiumBands(scope);
+      chart = renderPremiumBands(bands, obj.bandMetric ?? 'pct_gwp', obj.title);
+      note = `Policies in force at end of ${monthLabel(asOf, true)}, by GWP per policy`;
+    }
+    return `<section class="display-object widget-object chart-object${flash}" data-table-id="${esc(obj.id)}">
+      ${head}
+      <p class="chart-note">${esc(note)}</p>
+      ${chart}
+    </section>`;
+  }
+
   if (obj.widget === 'calculation') {
     const m = dataSource.metric(obj.metric!, obj.entityType, obj.entityId!);
     return `<section class="display-object widget-object${flash}" data-table-id="${esc(obj.id)}">
       ${head}
-      ${renderCalculationBlock(m.calc)}
+      <div class="chat-calc-chip widget-calc">${renderCalculationBlock(m.calc, { compact: true })}</div>
     </section>`;
   }
 

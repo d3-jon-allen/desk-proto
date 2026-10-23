@@ -110,6 +110,8 @@ export interface InsightSubject {
 export interface InsightWidget {
   id: string;
   kind: 'insight';
+  /** Desk layout size class (s | m | l); unset = default. */
+  size?: 's' | 'm' | 'l';
   title: string;
   /** Optional scope chip under the title (period, section, …). */
   scope?: string;

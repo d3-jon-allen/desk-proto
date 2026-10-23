@@ -2634,3 +2634,299 @@ button {
 .pill--related {
   border-color: var(--focus);
 }
+
+/* ---- Ledger charts (trend / retention / premium bands) ----
+   Categorical slots: dataviz reference palette, dark steps, validated on --surface. */
+:root {
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-4: #c98500;
+  --series-5: #d55181;
+  --series-other: #6a6a6a;
+  --chart-grid: #2c2c2a;
+  --chart-axis: #383835;
+}
+
+.chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.chart-grid {
+  stroke: var(--chart-grid);
+  stroke-width: 1;
+}
+
+.chart-grid.is-zero {
+  stroke: var(--chart-axis);
+}
+
+.chart-tick {
+  fill: var(--faint);
+  font-size: 11px;
+  font-family: var(--font);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Fills take the series color; lines and dot rings use stroke explicitly. */
+.chart-svg .series-1 { fill: var(--series-1); color: var(--series-1); }
+.chart-svg .series-2 { fill: var(--series-2); color: var(--series-2); }
+.chart-svg .series-3 { fill: var(--series-3); color: var(--series-3); }
+.chart-svg .series-4 { fill: var(--series-4); color: var(--series-4); }
+.chart-svg .series-5 { fill: var(--series-5); color: var(--series-5); }
+.chart-svg .series-other { fill: var(--series-other); color: var(--series-other); }
+
+.chart-line {
+  fill: none !important;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+/* 2px surface ring keeps dots legible where they sit on bars or lines. */
+.chart-dot {
+  stroke: var(--surface) !important;
+  stroke-width: 2;
+}
+
+.chart-hit {
+  fill: transparent;
+  cursor: crosshair;
+}
+
+.chart-hit:hover {
+  fill: rgb(255 255 255 / 0.04);
+}
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.chart-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.chart-swatch {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 2px;
+}
+
+.chart-swatch.is-line {
+  height: 2px;
+  border-radius: 1px;
+}
+
+.chart-swatch.series-1 { background: var(--series-1); }
+.chart-swatch.series-2 { background: var(--series-2); }
+.chart-swatch.series-3 { background: var(--series-3); }
+.chart-swatch.series-4 { background: var(--series-4); }
+.chart-swatch.series-5 { background: var(--series-5); }
+.chart-swatch.series-other { background: var(--series-other); }
+
+.chart-data summary {
+  cursor: pointer;
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+
+.chart-data[open] summary {
+  margin-bottom: 0.5rem;
+}
+
+.chart-note {
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+
+.chart-tip {
+  position: fixed;
+  z-index: 50;
+  pointer-events: none;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.45rem 0.6rem;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.4);
+}
+
+.chart-tip strong {
+  display: block;
+  font-weight: 600;
+}
+
+.list-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.list-pager-range {
+  margin-right: auto;
+}
+
+.list-pager .btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ---- Desk grid (layout.ts packs rows; each row is a small grid) ----
+   The desk widens to --desk-wide; rows collapse by the desk's own width (container queries). */
+:root {
+  --desk-wide: 90rem;
+}
+
+.desk-scroll > .case-banner,
+.desk-scroll > .draft-panel,
+.desk-scroll > .desk-composition {
+  max-width: var(--desk-wide);
+}
+
+.desk-composition {
+  container-type: inline-size;
+  container-name: desk;
+}
+
+.desk-row {
+  display: grid;
+  gap: 1rem;
+  align-items: start;
+  min-width: 0;
+}
+
+.desk-row.is-full {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.desk-row.is-halves {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.desk-row.is-quarters {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.desk-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.desk-cell {
+  position: relative;
+  min-width: 0;
+}
+
+.desk-cell > section {
+  width: 100%;
+}
+
+@container desk (max-width: 44rem) {
+  .desk-row.is-halves {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .desk-row.is-quarters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container desk (max-width: 26rem) {
+  .desk-row.is-quarters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Size + move controls: shown on hover / keyboard focus, left of the panel's own ✕. */
+.panel-tools {
+  position: absolute;
+  top: 0.75rem;
+  right: 3rem;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.desk-cell:hover > .panel-tools,
+.desk-cell:focus-within > .panel-tools {
+  opacity: 1;
+}
+
+.panel-tool {
+  min-width: 1.6rem;
+  height: 1.5rem;
+  padding: 0 0.35rem;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.panel-tool:hover:not(:disabled) {
+  background: var(--pill);
+  color: var(--text);
+}
+
+.panel-tool.is-on {
+  background: var(--pill);
+  color: var(--text);
+}
+
+.panel-tool:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.panel-tool:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.panel-tools-sep {
+  width: 1px;
+  height: 1rem;
+  margin: 0 2px;
+  background: var(--border);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel-tools {
+    transition: none;
+  }
+}
+
+/* Calculation widgets reuse the chat chip's one-line equation. */
+.widget-calc {
+  align-self: flex-start;
+  max-width: 100%;
+  overflow-x: auto;
+}

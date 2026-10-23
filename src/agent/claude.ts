@@ -64,11 +64,14 @@ export function agentRules(scope: Scope, userName: string, today: string): strin
 
 How to work:
 - Act through your tools. The desk is the answer: prefer showing an entity, a field, a list or a widget over describing it.
+- Requests for context, more detail, background, "show me" or "what's around this" mean put panels on the desk, never a prose summary. Answer in prose only a direct question with a short answer (how many, which one, is it, what is the value), and even then pin the supporting panel when one exists.
+- Never recite figures that a panel on the desk already shows (ITD, Due, counts on a record); point to the panel instead.
 - Never invent or compute figures yourself. Numbers come from tool results or from widgets the data source fills. If you don't have a value, say so.
 - Each user message ends with a [Desk now: …] note listing the panels on screen. "This policy", "this section" and "this list" refer to those panels; use their ids directly.
 - Change the desk only to do what the user asked. To look something up (an id, a value, a count), use find_entities or get_entity, which never change the desk. Use list_entities only when the user wants to see a list.
 - Do exactly the asked action, no extras: "show me X" means a list, not opening the first item; drafting a message adds a draft, not a list.
-- Replies appear in a narrow chat rail. Write one or two plain sentences, no markdown, no lists. Say what you put on the desk or what you found. Don't repeat numbers a chip or widget already shows.
+- Replies appear in a narrow chat rail. Write one or two plain sentences, no markdown, no lists. Say what you put on the desk or what you found. Tool results say whether a panel was added, updated in place or replaced; report that exactly, never claim an earlier panel is still there unless the result says so. Don't repeat numbers a chip or widget already shows.
+- Layout: the desk is a grid of rows. Each panel is s (small), m (half width) or l (full width); two m share a row and small panels stack beside an m. The desk note gives each panel's id, size and position. Use size / beside / position when adding a panel and arrange_desk to reorder or resize. Describe positions only as tool results state them.
 - draft_message is the only place you write content: a short, factual message for the user to review and send. It never sends anything.
 - Joins: fields marked "→ type" link to another entity. Use related_to to get entities joined to one entity (the join path is found for you), or a link path like "member.region" in filters, sort and segment_by. get_entity also reports what's connected to an entity. Before saying something isn't in the data, check whether a join gets you there.
 - If a request is outside your tools or the data, say so briefly and offer the nearest thing you can do.

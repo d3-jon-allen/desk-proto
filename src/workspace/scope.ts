@@ -7,7 +7,7 @@
 
 import { ENTITY_TYPES, type EntityType } from './entity.ts';
 
-export type WidgetKind = 'table' | 'calculation' | 'kpi' | 'breakdown';
+export type WidgetKind = 'table' | 'calculation' | 'kpi' | 'breakdown' | 'trend' | 'retention' | 'distribution';
 
 export interface Scope {
   id: string;
@@ -30,7 +30,7 @@ export const DESK_SCOPE: Scope = {
   id: 'desk',
   label: 'Monitoring desk',
   entityTypes: ['issue', 'reinsurer', 'treaty', 'section', 'contract', 'member', 'policy', 'claim', 'referral'],
-  widgets: ['table', 'calculation', 'kpi', 'breakdown'],
+  widgets: ['table', 'calculation', 'kpi', 'breakdown', 'trend', 'retention', 'distribution'],
   metrics: [
     { name: 'residual_share', entityTypes: ['section'], describe: 'Due ÷ ITD on a section' },
     { name: 'rate_on_line', entityTypes: ['policy'], describe: 'GWP ÷ limit on a policy' },
@@ -38,9 +38,11 @@ export const DESK_SCOPE: Scope = {
   ],
   rules: `- "Residual" is the unreconciled Due amount on a section after the statement tie-out. Tolerance is €1.
 - Issues are the attention list. Opening a treaty that has an issue opens that issue's case desk.
+- "More context" on a tie-out break or a section = the treaty's sections table under the section (add_widget table, view sections) so the peer sections show beside the break. On a record, context = list_entities of what's Connected to it.
 - Underwriting and reinsurance connect through members: each member's program cedes to one treaty, so policy.treaty and member.treaty lead to treaty.reinsurer. Phrases like "Torgus policies", "claims for this member" or "referrals ceded to Allianz" are joins: use related_to (or a link path filter) rather than a text search.
 - Treaty loss ratios by cedant and section live on contract.lossRatio; underwriting loss ratios come from the loss_ratio metric.
-- The prototype's today is 9 Feb 2025; "this quarter" ends 2025-03-31. Dates are ISO YYYY-MM-DD in filters.`,
+- The prototype's today is 9 Feb 2025; "this quarter" ends 2025-03-31. Dates are ISO YYYY-MM-DD in filters.
+- Monthly history (trend, retention, distribution widgets) defaults to the last 12 months, 2024-02 to 2025-01; pass from "2023-02" for the full two years (the first year is the book ramping up). Policies are new business or renewals; terms that didn't renew show as lost premium in their expiry month.`,
 };
 
 /** Declared to show scope is config only — not wired into the UI. */
@@ -48,7 +50,7 @@ export const UNDERWRITING_SCOPE: Scope = {
   id: 'underwriting',
   label: 'Underwriting',
   entityTypes: ['member', 'policy', 'claim', 'referral'],
-  widgets: ['kpi', 'breakdown', 'calculation'],
+  widgets: ['kpi', 'breakdown', 'calculation', 'trend', 'retention', 'distribution'],
   metrics: [
     { name: 'rate_on_line', entityTypes: ['policy'], describe: 'GWP ÷ limit on a policy' },
     { ...LOSS_RATIO, entityTypes: ['policy', 'member'] },

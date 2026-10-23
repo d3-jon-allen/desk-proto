@@ -7,6 +7,7 @@
 import type { MessagePart } from '../message.ts';
 import { dataSource, formatValue, type EntityRecord, type Filter, type FilterOp, type Related, type Sort } from '../workspace/datasource.ts';
 import { entityType } from '../workspace/entity.ts';
+import type { ArrangeChanges, Placement } from '../workspace/layout.ts';
 import type { Scope, WidgetKind } from '../workspace/scope.ts';
 import type { SampleTool } from './claude.ts';
 
@@ -22,18 +23,27 @@ export interface WidgetConfigInput {
   related?: Related;
   title?: string;
   placement?: 'desk' | 'chat';
+  /** Where the panel goes on the desk grid. */
+  layout?: Placement;
+  /** trend / retention / distribution */
+  from?: string;
+  to?: string;
+  cumulative?: boolean;
+  band_metric?: 'pct_gwp' | 'gwp' | 'count';
 }
 
 /** What the desk can do — the agent's action space is the user's. */
 export interface WorkspaceOps {
   deskState(): unknown;
-  showEntity(type: string, id: string): string;
+  showEntity(type: string, id: string, placement?: Placement): string;
   showField(type: string, id: string, field: string): string;
-  listEntities(type: string, filters: Filter[], sort?: Sort, related?: Related, limit?: number): string;
+  listEntities(type: string, filters: Filter[], sort?: Sort, related?: Related, limit?: number, placement?: Placement): string;
   addWidget(kind: WidgetKind, config: WidgetConfigInput, chatParts: MessagePart[]): string;
   setFilter(field: string, op: FilterOp | 'clear', value?: string | number): string;
   draftMessage(body: string): string;
   nextIssue(): string;
+  arrangeDesk(changes: ArrangeChanges): string;
+  removePanel(panel: string): string;
 }
 
 const FILTER_OPS: FilterOp[] = ['=', '!=', '>', '>=', '<', '<=', 'contains'];
@@ -54,6 +64,13 @@ function toFilters(raw: unknown): Filter[] {
     const value = typeof r.value === 'number' ? r.value : String(r.value ?? '');
     return { field: String(r.field ?? ''), op, value };
   });
+}
+
+function toPlacement(input: Record<string, unknown>): Placement | undefined {
+  const size = input.size === 's' || input.size === 'm' || input.size === 'l' ? input.size : undefined;
+  const beside = input.beside ? String(input.beside) : undefined;
+  const position = input.position === 'top' || input.position === 'end' ? input.position : undefined;
+  return size || beside || position ? { size, beside, position } : undefined;
 }
 
 function toSort(raw: unknown): Sort | undefined {
@@ -114,6 +131,12 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
     properties: { type: typeEnum, id: { type: 'string' } },
     required: ['type', 'id'],
   };
+  // Desk grid placement, shared by show_entity, list_entities and add_widget.
+  const layoutProps = {
+    size: { type: 'string', enum: ['s', 'm', 'l'], description: 's small, m half width, l full width. Omit for the default.' },
+    beside: { type: 'string', description: 'Panel id (from the desk note) to sit right after and beside.' },
+    position: { type: 'string', enum: ['top', 'end'] },
+  };
   const sortSchema = {
     type: 'object',
     properties: { field: { type: 'string' }, dir: { type: 'string', enum: ['asc', 'desc'] } },
@@ -172,6 +195,7 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
           sort: sortSchema,
           related_to: relatedSchema,
           limit: { type: 'integer', description: 'Show only the first N rows after sorting, e.g. 5 for "the five newest".' },
+          ...layoutProps,
         },
         required: ['type'],
       },
@@ -182,15 +206,15 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
         const sort = toSort(input.sort);
         const related = toRelated(scope, input.related_to);
         const result = summarize(type, filters, sort, related, limit ?? 15);
-        ops.listEntities(type, filters, sort, related, limit);
+        ops.listEntities(type, filters, sort, related, limit, toPlacement(input));
         return result;
       },
     },
     {
       name: 'show_entity',
       description: 'Opens the detail template for one entity on the desk. Opening a treaty or section that has an issue opens that issue\'s case desk.',
-      inputSchema: { type: 'object', properties: { type: typeEnum, id: { type: 'string' } }, required: ['type', 'id'] },
-      execute: (input) => ops.showEntity(requireType(scope, input.type), String(input.id)),
+      inputSchema: { type: 'object', properties: { type: typeEnum, id: { type: 'string' }, ...layoutProps }, required: ['type', 'id'] },
+      execute: (input) => ops.showEntity(requireType(scope, input.type), String(input.id), toPlacement(input)),
     },
     {
       name: 'show_field',
@@ -204,7 +228,7 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
     },
     {
       name: 'add_widget',
-      description: `Adds a widget the data source fills. Types: table (a treaty view: entity_type "treaty", entity_id, view sections | signed-lines | contracts | statements); calculation (metric, entity_type, entity_id; placement "chat" attaches it to your reply instead of the desk); kpi (entity_type, measure, agg sum | count | avg, filters, related_to); breakdown (kpi plus segment_by, a dimension or link path like "member" or "policy.lob"). Metrics: ${scope.metrics.map((m) => `${m.name} (${m.entityTypes.join(', ')})`).join('; ')}.`,
+      description: `Adds a widget the data source fills. table: a treaty view (entity_type "treaty", entity_id, view); view sections is the context for a tie-out break. calculation: metric on entity_type + entity_id; placement "chat" attaches it to your reply. kpi: measure + agg over entity_type, with filters / related_to. breakdown: kpi plus segment_by (dimension or link path). trend: monthly policy-book series, measure gwp_written | premium_earned | policies_in_force | claims_incurred | claims_reported, optional segment_by (policy dimension or link), cumulative, from / to (YYYY-MM). retention: new / retained / lost premium by month. distribution: premium-per-policy bands, band_metric. trend, retention and distribution chart policies; filters and related_to choose which. Metrics: ${scope.metrics.map((m) => `${m.name} (${m.entityTypes.join(', ')})`).join('; ')}.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -220,6 +244,11 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
           related_to: relatedSchema,
           title: { type: 'string' },
           placement: { type: 'string', enum: ['desk', 'chat'] },
+          cumulative: { type: 'boolean' },
+          from: { type: 'string', description: 'First month, YYYY-MM. Default 2024-02; history starts 2023-02.' },
+          to: { type: 'string', description: 'Last month, YYYY-MM (history ends 2025-01).' },
+          band_metric: { type: 'string', enum: ['pct_gwp', 'gwp', 'count'] },
+          ...layoutProps,
         },
         required: ['type'],
       },
@@ -239,6 +268,11 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
           related: toRelated(scope, cfg.related_to),
           title: cfg.title ? String(cfg.title) : undefined,
           placement: cfg.placement === 'chat' ? 'chat' : 'desk',
+          from: cfg.from ? String(cfg.from) : undefined,
+          to: cfg.to ? String(cfg.to) : undefined,
+          cumulative: cfg.cumulative === true,
+          layout: toPlacement(cfg),
+          band_metric: cfg.band_metric === 'gwp' || cfg.band_metric === 'count' ? cfg.band_metric : cfg.band_metric === 'pct_gwp' ? 'pct_gwp' : undefined,
         };
         if (config.metric) {
           const m = scope.metrics.find((x) => x.name === config.metric);
@@ -276,6 +310,41 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
       description: 'Opens a message draft on the desk with the body you write, for the user to edit and send. Nothing is sent.',
       inputSchema: { type: 'object', properties: { body: { type: 'string' } }, required: ['body'] },
       execute: (input) => ops.draftMessage(String(input.body ?? '')),
+    },
+    {
+      name: 'arrange_desk',
+      description:
+        'Rearranges panels already on the desk: order lists panel ids to put first, in that order (the rest keep their order after them); sizes sets s / m / l per panel. Returns every panel\'s new position.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          order: { type: 'array', items: { type: 'string' } },
+          sizes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: { panel: { type: 'string' }, size: { type: 'string', enum: ['s', 'm', 'l'] } },
+              required: ['panel', 'size'],
+            },
+          },
+        },
+      },
+      execute: (input) => {
+        const order = Array.isArray(input.order) ? input.order.map(String) : undefined;
+        const sizes = Array.isArray(input.sizes)
+          ? input.sizes
+              .map((x) => x as Record<string, unknown>)
+              .filter((x) => x.size === 's' || x.size === 'm' || x.size === 'l')
+              .map((x) => ({ panel: String(x.panel), size: x.size as 's' | 'm' | 'l' }))
+          : undefined;
+        return ops.arrangeDesk({ order, sizes });
+      },
+    },
+    {
+      name: 'remove_panel',
+      description: 'Removes one panel from the desk by its panel id (from the desk note).',
+      inputSchema: { type: 'object', properties: { panel: { type: 'string' } }, required: ['panel'] },
+      execute: (input) => ops.removePanel(String(input.panel)),
     },
     {
       name: 'next_issue',

@@ -56,6 +56,8 @@ import { entityField, entityType, resolveFieldPath } from './workspace/entity.ts
 import { TODAY_ISO } from './workspace/book.ts';
 import { ACTIVE_SCOPE } from './workspace/scope.ts';
 import { renderList, renderRecord, renderWidget } from './workspace/templates.ts';
+import { describePosition, packRows, PANEL_SIZES, type PanelSize, type Placement, type Row } from './workspace/layout.ts';
+import { premiumBands, retention, trend, TREND_MEASURES, type TrendMeasure } from './workspace/ledger.ts';
 
 /** roster = attention list; focus = one issue's case desk; browse = free desk (entities, no case). */
 type DeskMode = 'roster' | 'focus' | 'browse';
@@ -222,9 +224,12 @@ const state: AppState = {
 let toastTimer: number | null = null;
 let toastSeq = 0;
 let pendingDeskScroll = false;
+/** Panel to bring into view after the next render; null = the latest panel. */
+let pendingScrollTarget: string | null = null;
 
-function markDeskScroll(): void {
+function markDeskScroll(targetId?: string): void {
   pendingDeskScroll = true;
+  pendingScrollTarget = targetId ?? null;
 }
 
 function showToast(message: string): void {
@@ -266,9 +271,16 @@ function undoDismissDraft(): void {
   render();
 }
 
-function scrollDeskToLatest(): void {
+function scrollDeskToLatest(targetId: string | null = null): void {
   const scroller = app.querySelector('.desk-scroll');
   if (!scroller) return;
+  const target = targetId
+    ? scroller.querySelector<HTMLElement>(`.desk-composition [data-table-id="${CSS.escape(targetId)}"]`)
+    : null;
+  if (target) {
+    requestAnimationFrame(() => target.scrollIntoView({ behavior: 'smooth', block: 'start', inline: 'nearest' }));
+    return;
+  }
   const widgets = scroller.querySelectorAll(
     '.desk-composition > *, .draft-panel',
   );
@@ -345,10 +357,6 @@ function treatyFor(table: TableDeskObject): TreatyObject | null {
   return TREATIES[table.treatyId] ?? null;
 }
 
-function sectionObjects(): SectionDeskObject[] {
-  return state.desk.filter((o): o is SectionDeskObject => o.kind === 'section');
-}
-
 /** Patch fields on the case section card without rebuilding the desk. */
 function patchCaseSection(
   patch: Partial<Pick<SectionDeskObject, 'highlightDue' | 'residualShare' | 'section'>>,
@@ -379,7 +387,9 @@ function focusSectionOnDesk(
     : [];
   const insights = state.desk.filter((o): o is InsightDeskObject => o.kind === 'insight');
   const panes = state.desk.filter((o): o is TableDeskObject => o.kind === 'table' && !!o.title);
-  state.desk = [sectionObj, ...tables, ...insights, ...panes, ...genericObjects()];
+  // Keep the residual pin beside its section: both half width, insights straight after the card.
+  const paired = insights.some((o) => o.id === INSIGHT_RESIDUAL_ID);
+  state.desk = [paired ? { ...sectionObj, size: 'm' as PanelSize } : sectionObj, ...insights, ...tables, ...panes, ...genericObjects()];
   state.focusTableId = tables[0]?.id ?? null;
   state.layout = 'stack';
   return sectionObj;
@@ -416,7 +426,7 @@ function addTreatyTableBesideSection(
   const insights = state.desk.filter((o): o is InsightDeskObject => o.kind === 'insight');
   const panes = state.desk.filter((o): o is TableDeskObject => o.kind === 'table' && !!o.title);
   // Only this treaty's case section + its collection table (drop foreign peer sections).
-  state.desk = [caseSection, table, ...insights, ...panes, ...genericObjects()];
+  state.desk = [caseSection, ...insights, table, ...panes, ...genericObjects()];
   state.focusTableId = table.id;
   state.layout = 'stack';
   markDeskScroll();
@@ -492,7 +502,8 @@ function placeResidualInsightBesideSection(): void {
   const otherInsights = state.desk.filter(
     (o): o is InsightDeskObject => o.kind === 'insight' && o.id !== INSIGHT_RESIDUAL_ID,
   );
-  state.desk = [section, insight, ...otherInsights, ...tables, ...panes, ...genericObjects()];
+  // Section and its residual pin share a row, half width each.
+  state.desk = [{ ...section, size: 'm' }, { ...insight, size: 'm' }, ...otherInsights, ...tables, ...panes, ...genericObjects()];
   state.layout = 'split';
   markDeskScroll();
 }
@@ -525,6 +536,12 @@ function applyDeskOp(op: DeskOp): void {
       state.flash = null;
       render();
     }, 900);
+    return;
+  }
+
+  if (op.type === 'add-metric-widget') {
+    state.chipMenu = null;
+    ops.addWidget('calculation', { metric: op.metric, entity_type: op.entityType, entity_id: op.entityId, placement: 'desk' }, []);
     return;
   }
 
@@ -999,9 +1016,43 @@ function scriptedReply(userTextIn: string): void {
     }
     if (anchor && ['policy', 'member', 'treaty', 'reinsurer'].includes(anchor.type)) {
       const m = dataSource.metric('loss_ratio', anchor.type, anchor.id);
-      say(`Loss ratio for ${titleOf(anchor)}.`, [{ type: 'calc', calc: m.calc }]);
+      say(`Loss ratio for ${titleOf(anchor)}.`, [
+        { type: 'calc', calc: m.calc, apply: { type: 'add-metric-widget', metric: 'loss_ratio', entityType: anchor.type, entityId: anchor.id } },
+      ]);
       return;
     }
+  }
+
+  // Ledger charts: trend / retention / premium bands, optionally scoped to a named or on-desk entity.
+  const wantsRetention = q.includes('retention') || q.includes('retained') || (q.includes('lost') && q.includes('premium'));
+  const wantsBands = q.includes('distribution') || q.includes('band') || q.includes('policy size');
+  const wantsTrend = q.includes('trend') || q.includes('over time') || q.includes('by month') || q.includes('monthly');
+  if (wantsRetention || wantsBands || wantsTrend) {
+    const related = anchor && anchor.type !== 'policy' ? anchor : undefined;
+    const scoped = related ? ` for ${titleOf(related)}` : ' for the whole book';
+    if (wantsRetention) {
+      ops.addWidget('retention', { related, filters: [] }, []);
+      say(`New, retained and lost premium by month${scoped} is on the desk.`);
+      return;
+    }
+    if (wantsBands) {
+      ops.addWidget('distribution', { related, filters: [], band_metric: q.includes('count') ? 'count' : 'pct_gwp' }, []);
+      say(`Premium distribution by policy size${scoped} is on the desk.`);
+      return;
+    }
+    const measure: TrendMeasure = q.includes('claim')
+      ? q.includes('count') || q.includes('number') || q.includes('reported')
+        ? 'claims_reported'
+        : 'claims_incurred'
+      : q.includes('earned')
+        ? 'premium_earned'
+        : q.includes('in force') || q.includes('policy count') || q.includes('policies')
+          ? 'policies_in_force'
+          : 'gwp_written';
+    const segment = q.includes('line of business') || q.includes('by lob') ? 'lob' : q.includes('by member') ? 'member' : q.includes('by reinsurer') ? 'treaty.reinsurer' : undefined;
+    ops.addWidget('trend', { related, filters: [], measure, segment_by: segment, cumulative: q.includes('cumulative') }, []);
+    say(`${TREND_MEASURES[measure].label} by month${segment ? `, split by ${segment === 'lob' ? 'line of business' : segment === 'member' ? 'member' : 'reinsurer'},` : ''}${scoped} is on the desk.`);
+    return;
   }
 
   // "What can you show me about X" → X's record, which lists everything joined to it.
@@ -1313,13 +1364,72 @@ function fieldPathLabel(type: string, path: string): string {
   return [...hops.map((h) => h.field.label), field.label].join(' · ');
 }
 
-function placeGeneric(obj: RecordDeskObject | ListDeskObject | WidgetDeskObject): void {
+/** What a desk change did, in words the agent can repeat truthfully. */
+function panelName(o: DeskObject): string {
+  if (o.kind === 'record') return `the ${entityType(o.entityType).label.toLowerCase()} ${o.entityId} record`;
+  if (o.kind === 'list') return `the ${entityType(o.entityType).plural.toLowerCase()} list`;
+  if (o.kind === 'widget' || o.kind === 'insight') return `the "${o.title}" panel`;
+  if (o.kind === 'section') return `the section ${o.section} card`;
+  return 'a treaty table';
+}
+
+/**
+ * Put a generic panel on the desk. Same id → replaced in place. A record replaces
+ * the open record (one focus record at a time), also in place. Returns a sentence
+ * saying exactly what happened, for tool results.
+ */
+function placeGeneric(obj: RecordDeskObject | ListDeskObject | WidgetDeskObject, placement: Placement = {}): string {
   if (state.deskMode === 'roster') enterBrowse();
   if (state.deskMode === 'focus' && !CASE_ENTITY_TYPES.has(obj.entityType)) enterBrowse();
-  const rest = state.desk.filter((o) => o.id !== obj.id);
-  state.desk = obj.kind === 'record' ? [obj, ...rest.filter((o) => o.kind !== 'record')] : [...rest, obj];
-  markDeskScroll();
+  if (placement.size) obj.size = placement.size;
+  const sameIdx = state.desk.findIndex((o) => o.id === obj.id);
+  const recordIdx = obj.kind === 'record' ? state.desk.findIndex((o) => o.kind === 'record') : -1;
+  const idx = sameIdx >= 0 ? sameIdx : recordIdx;
+  let outcome: string;
+  if (idx >= 0 && !placement.beside && !placement.position) {
+    const old = state.desk[idx]!;
+    if (!obj.size && old.size) obj.size = old.size; // a replacement keeps the slot's size
+    const before = panelName(old);
+    const after = panelName(obj);
+    outcome =
+      old.id !== obj.id
+        ? `Replaced ${before} with ${after} in the same spot.`
+        : before === after
+          ? `Updated ${before} in place.`
+          : `Changed ${before} to ${after} in place (the earlier version is no longer on the desk).`;
+    state.desk = state.desk.map((o, i) => (i === idx ? obj : o));
+  } else {
+    const replaced = idx >= 0 ? state.desk[idx]! : null;
+    let desk = replaced ? state.desk.filter((_, i) => i !== idx) : [...state.desk];
+    let at = obj.kind === 'record' && !placement.position && !placement.beside ? 0 : desk.length;
+    if (placement.position === 'top') at = 0;
+    if (placement.beside) {
+      const anchorIdx = desk.findIndex((o) => o.id === placement.beside);
+      if (anchorIdx < 0) throw new Error(`No panel "${placement.beside}" on the desk. Panel ids are in the desk note.`);
+      at = anchorIdx + 1;
+      // Two panels can only sit side by side if neither takes a full row.
+      if (panelSize(desk[anchorIdx]!) === 'l') desk = desk.map((o, i) => (i === anchorIdx ? { ...o, size: 'm' as PanelSize } : o));
+      if (panelSize(obj) === 'l') obj.size = 'm';
+    }
+    desk.splice(at, 0, obj);
+    state.desk = desk;
+    outcome = replaced ? `Moved and replaced ${panelName(replaced)} with ${panelName(obj)}.` : `Added ${panelName(obj)}.`;
+  }
+  outcome += ` It sits at ${describePosition(deskRows(), obj.id, shortName)}.`;
+  markDeskScroll(obj.id);
   flashDesk(obj.id);
+  return outcome;
+}
+
+/** Short label for position sentences ("beside Premium retention"). */
+function shortName(id: string): string {
+  const o = state.desk.find((x) => x.id === id);
+  if (!o) return id;
+  if (o.kind === 'record') return dataSource.get(o.entityType, o.entityId)?.title ?? o.entityId;
+  if (o.kind === 'list') return `${entityType(o.entityType).plural} list`;
+  if (o.kind === 'widget' || o.kind === 'insight') return o.title;
+  if (o.kind === 'section') return `Section ${o.section.replace(' - ', ' – ')}`;
+  return o.title ?? TREATIES[o.treatyId]?.label ?? 'Treaty table';
 }
 
 function describePanel(o: DeskObject): Record<string, unknown> {
@@ -1335,12 +1445,13 @@ const ops: WorkspaceOps = {
   deskState: () => ({
     mode: state.deskMode,
     openIssue: state.deskMode === 'focus' ? (currentItem()?.title ?? null) : null,
-    panels: state.desk.map(describePanel),
+    // Panel ids, sizes and positions let the agent place and arrange panels precisely.
+    panels: state.desk.map((o) => ({ panel: o.id, size: panelSize(o), at: describePosition(deskRows(), o.id, shortName), ...describePanel(o) })),
     draft: state.draftOpen ? (state.draftSent ? 'sent' : 'open') : 'none',
     parkedInDrawer: state.drawer.length,
   }),
 
-  showEntity(type, id) {
+  showEntity(type, id, placement) {
     const t = entityType(type);
     const rec = dataSource.get(type, id);
     if (!rec) throw new Error(`No ${type} "${id}". Use list_entities to find ids.`);
@@ -1365,8 +1476,8 @@ const ops: WorkspaceOps = {
       flashDesk('residual');
       return `Section ${rec.title} is on the desk.`;
     }
-    placeGeneric({ id: `record-${type}-${id}`, kind: 'record', entityType: type, entityId: id });
-    return `Opened ${t.label.toLowerCase()} ${id} (${rec.title}).`;
+    const outcome = placeGeneric({ id: `record-${type}-${id}`, kind: 'record', entityType: type, entityId: id }, placement);
+    return `${outcome} (${rec.title})`;
   },
 
   showField(type, id, field) {
@@ -1384,17 +1495,16 @@ const ops: WorkspaceOps = {
       throw new Error(`Fields on ${type} can't be highlighted. Use show_entity, or show_field on a section.`);
     }
     if (!dataSource.get(type, id)) throw new Error(`No ${type} "${id}".`);
-    placeGeneric({ id: `record-${type}-${id}`, kind: 'record', entityType: type, entityId: id, highlight: field });
-    return `Highlighted ${field} on ${type} ${id}.`;
+    const outcome = placeGeneric({ id: `record-${type}-${id}`, kind: 'record', entityType: type, entityId: id, highlight: field });
+    return `${outcome} Highlighted ${field}.`;
   },
 
-  listEntities(type, filters, sort, related, limit) {
+  listEntities(type, filters, sort, related, limit, placement) {
     if (type === 'issue' && filters.length === 0 && !related) {
       showRoster({ quiet: true });
       return 'Attention roster shown.';
     }
-    placeGeneric({ id: `list-${type}`, kind: 'list', entityType: type, filters, sort, related, limit });
-    return `${entityType(type).plural} list shown.`;
+    return placeGeneric({ id: `list-${type}`, kind: 'list', entityType: type, filters, sort, related, limit }, placement);
   },
 
   addWidget(kind, cfg, chatParts) {
@@ -1427,7 +1537,13 @@ const ops: WorkspaceOps = {
       const torResidual = cfg.metric === 'residual_share' && cfg.entity_id === 'tor-qs-2025/A - EU';
       if (cfg.metric === 'residual_share') state.demo.sawResidualPct = true;
       if (cfg.placement === 'chat') {
-        chatParts.push({ type: 'calc', calc: m.calc, apply: torResidual ? { type: 'show-residual-insight' } : undefined });
+        chatParts.push({
+          type: 'calc',
+          calc: m.calc,
+          apply: torResidual
+            ? { type: 'show-residual-insight' }
+            : { type: 'add-metric-widget', metric: cfg.metric, entityType: cfg.entity_type, entityId: cfg.entity_id },
+        });
         return `${m.label} = ${m.value}. Calculation chip attached to your reply.`;
       }
       if (torResidual) {
@@ -1436,7 +1552,7 @@ const ops: WorkspaceOps = {
         return `${m.label} = ${m.value}, pinned beside the section.`;
       }
       if (cfg.entity_type === 'section') openTreatyContext(splitSectionId(cfg.entity_id).treatyId);
-      placeGeneric({
+      const outcome = placeGeneric({
         id: `calc-${cfg.metric}-${cfg.entity_id}`,
         kind: 'widget',
         widget: 'calculation',
@@ -1444,8 +1560,50 @@ const ops: WorkspaceOps = {
         entityId: cfg.entity_id,
         metric: cfg.metric,
         title: `${m.label} · ${dataSource.get(cfg.entity_type, cfg.entity_id)?.title ?? cfg.entity_id}`,
-      });
-      return `${m.label} = ${m.value}, on the desk.`;
+      }, cfg.layout);
+      return `${m.label} = ${m.value}. ${outcome}`;
+    }
+
+    // Ledger charts — always over policies, scoped by filters / related_to.
+    if (kind === 'trend' || kind === 'retention' || kind === 'distribution') {
+      const filters = cfg.filters ?? [];
+      for (const fl of filters) resolveFieldPath('policy', fl.field);
+      const scopeTitle = cfg.related ? ` · ${dataSource.get(cfg.related.type, cfg.related.id)?.title ?? cfg.related.id}` : '';
+      let title: string;
+      let measure: string | undefined;
+      if (kind === 'trend') {
+        measure = cfg.measure ?? 'gwp_written';
+        if (!(measure in TREND_MEASURES)) {
+          throw new Error(`trend measure must be one of ${Object.keys(TREND_MEASURES).join(', ')}.`);
+        }
+        // Validate the segment and scope now so a bad call errors instead of rendering an empty chart.
+        trend(measure as TrendMeasure, { filters, related: cfg.related, segmentBy: cfg.segment_by });
+        const label = TREND_MEASURES[measure as TrendMeasure].label;
+        const lowerFirst = /^[A-Z][a-z]/.test(label) ? label[0]!.toLowerCase() + label.slice(1) : label;
+        title = `${cfg.cumulative ? `Cumulative ${lowerFirst}` : label}${cfg.segment_by ? ` by ${fieldPathLabel('policy', cfg.segment_by).split(' · ').pop()!.toLowerCase()}` : ''}`;
+      } else if (kind === 'retention') {
+        retention({ filters, related: cfg.related });
+        title = 'Premium retention';
+      } else {
+        premiumBands({ filters, related: cfg.related });
+        title = 'Premium distribution by policy size';
+      }
+      title = (cfg.title ?? title) + (cfg.title ? '' : scopeTitle);
+      return placeGeneric({
+        id: `${kind}-${measure ?? kind}-${cfg.segment_by ?? 'all'}-${cfg.related?.id ?? 'book'}`,
+        kind: 'widget',
+        widget: kind,
+        entityType: 'policy',
+        title,
+        measure,
+        segmentBy: cfg.segment_by,
+        filters,
+        related: cfg.related,
+        from: cfg.from,
+        to: cfg.to,
+        cumulative: cfg.cumulative,
+        bandMetric: cfg.band_metric,
+      }, cfg.layout);
     }
 
     // kpi / breakdown
@@ -1467,7 +1625,7 @@ const ops: WorkspaceOps = {
         ? `${agg === 'count' ? `${t.plural} count` : agg === 'avg' ? `Average ${lower(measureLabel)}` : measureLabel} by ${lower(segLabel)}`
         : `${agg === 'count' ? `${t.plural} count` : `${agg === 'avg' ? 'Average' : 'Total'} ${lower(measureLabel)}`}`) +
       (relatedTitle && !cfg.title ? ` · ${relatedTitle}` : '');
-    placeGeneric({
+    const outcome = placeGeneric({
       id: `${kind}-${type}-${cfg.measure ?? 'count'}-${cfg.segment_by ?? 'all'}-${cfg.related?.id ?? 'all'}`,
       kind: 'widget',
       widget: kind,
@@ -1478,8 +1636,8 @@ const ops: WorkspaceOps = {
       segmentBy: cfg.segment_by,
       filters: cfg.filters ?? [],
       related: cfg.related,
-    });
-    return `${title} is on the desk (${rows.length} ${kind === 'breakdown' ? 'groups' : 'value'}).`;
+    }, cfg.layout);
+    return `${outcome} (${rows.length} ${kind === 'breakdown' ? 'groups' : 'value'})`;
   },
 
   setFilter(field, op, value) {
@@ -1515,8 +1673,8 @@ const ops: WorkspaceOps = {
     entityField(list.entityType, field);
     const others = list.filters.filter((x) => x.field !== field);
     const filters = op === 'clear' ? others : [...others, { field, op, value: value ?? '' }];
-    placeGeneric({ ...list, filters });
-    return `${entityType(list.entityType).plural} list now has ${dataSource.list(list.entityType, filters).length} rows.`;
+    placeGeneric({ ...list, filters, page: 0 });
+    return `Updated the ${entityType(list.entityType).plural.toLowerCase()} list in place; it now has ${dataSource.list(list.entityType, filters).length} rows.`;
   },
 
   draftMessage(body) {
@@ -1529,6 +1687,43 @@ const ops: WorkspaceOps = {
     markDeskScroll();
     render();
     return 'Draft is on the desk for the user to review and send.';
+  },
+
+  arrangeDesk(changes) {
+    const ids = new Set(state.desk.map((o) => o.id));
+    const check = (id: string) => {
+      if (!ids.has(id)) throw new Error(`No panel "${id}" on the desk. Panels: ${[...ids].join(', ')}.`);
+    };
+    let desk = [...state.desk];
+    if (changes.order?.length) {
+      changes.order.forEach(check);
+      const first = changes.order.map((id) => desk.find((o) => o.id === id)!);
+      desk = [...first, ...desk.filter((o) => !changes.order!.includes(o.id))];
+    }
+    for (const { panel, size } of changes.sizes ?? []) {
+      check(panel);
+      if (!PANEL_SIZES.includes(size)) throw new Error(`Size must be one of ${PANEL_SIZES.join(', ')}.`);
+      desk = desk.map((o) => (o.id === panel ? { ...o, size } : o));
+    }
+    if (changes.move) {
+      check(changes.move.panel);
+      const i = desk.findIndex((o) => o.id === changes.move!.panel);
+      const j = i + changes.move.dir;
+      if (j >= 0 && j < desk.length) [desk[i], desk[j]] = [desk[j]!, desk[i]!];
+    }
+    state.desk = desk;
+    render();
+    const rows = deskRows();
+    return `Desk arranged. ${state.desk.map((o) => `${shortName(o.id)}: ${describePosition(rows, o.id, shortName)}`).join('; ')}.`;
+  },
+
+  removePanel(panel) {
+    const o = state.desk.find((x) => x.id === panel);
+    if (!o) throw new Error(`No panel "${panel}" on the desk.`);
+    state.desk = state.desk.filter((x) => x.id !== panel);
+    if (state.focusTableId === panel) state.focusTableId = primaryTable()?.id ?? null;
+    render();
+    return `Removed ${panelName(o)}.`;
   },
 
   nextIssue() {
@@ -2285,14 +2480,6 @@ function renderTableObject(table: TableDeskObject): string {
   </section>`;
 }
 
-function residualInsightOnDesk(): InsightDeskObject | null {
-  return (
-    state.desk.find(
-      (o): o is InsightDeskObject => o.kind === 'insight' && o.id === INSIGHT_RESIDUAL_ID,
-    ) ?? null
-  );
-}
-
 function renderSectionDeskObject(sectionObj: SectionDeskObject): string {
   const treaty = TREATIES[sectionObj.treatyId];
   if (!treaty) {
@@ -2326,38 +2513,63 @@ function renderGenericObject(o: RecordDeskObject | ListDeskObject | WidgetDeskOb
   return renderWidget(o, opts);
 }
 
+/** Size class a panel renders at: its own choice, else its kind's default. */
+function panelSize(o: DeskObject): PanelSize {
+  if (o.size) return o.size;
+  switch (o.kind) {
+    case 'table':
+      return o.title ? 'm' : 'l';
+    case 'section':
+      return 'l';
+    case 'insight':
+      return 'm';
+    case 'record':
+      return 'm';
+    case 'list':
+      return 'l';
+    case 'widget':
+      return o.widget === 'calculation' || o.widget === 'kpi' ? 's' : 'm';
+  }
+}
+
+function deskRows(): Row[] {
+  return packRows(state.desk.map((o) => ({ id: o.id, size: panelSize(o) })));
+}
+
+const SIZE_LABEL: Record<PanelSize, string> = { s: 'Small', m: 'Half width', l: 'Full width' };
+
+/** Size + move controls, shared with the agent's arrange_desk. */
+function renderPanelTools(o: DeskObject, idx: number): string {
+  const size = panelSize(o);
+  const sizes = PANEL_SIZES.map(
+    (sz) =>
+      `<button type="button" class="panel-tool${sz === size ? ' is-on' : ''}" data-panel-size="${esc(o.id)}" data-size="${sz}" aria-pressed="${sz === size}" title="${SIZE_LABEL[sz]}">${sz.toUpperCase()}</button>`,
+  ).join('');
+  return `<div class="panel-tools" role="group" aria-label="Arrange panel">
+    <button type="button" class="panel-tool" data-panel-move="${esc(o.id)}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} title="Move earlier" aria-label="Move earlier">‹</button>
+    <button type="button" class="panel-tool" data-panel-move="${esc(o.id)}" data-dir="1" ${idx === state.desk.length - 1 ? 'disabled' : ''} title="Move later" aria-label="Move later">›</button>
+    <span class="panel-tools-sep" aria-hidden="true"></span>
+    ${sizes}
+  </div>`;
+}
+
 function renderDesk(): string {
   if (state.desk.length === 0) return '';
-  const sections = sectionObjects();
-  const residual = residualInsightOnDesk();
-  const otherInsights = state.desk.filter(
-    (o): o is InsightDeskObject => o.kind === 'insight' && o.id !== INSIGHT_RESIDUAL_ID,
-  );
-  const primaryTables = state.desk.filter(
-    (o): o is TableDeskObject => o.kind === 'table' && !o.title,
-  );
-  const panes = state.desk.filter((o): o is TableDeskObject => o.kind === 'table' && !!o.title);
-
-  const focusHtml =
-    sections.map((s) => renderSectionDeskObject(s)).join('') +
-    (residual
-      ? renderInsightWidget(residual, {
-          flash: state.flash === 'residual',
-          showRemove: true,
-          interactiveLinks: true,
-        })
-      : '');
-
-  const generic = genericObjects();
-  const recordsHtml = generic.filter((o) => o.kind === 'record').map(renderGenericObject).join('');
-  const genericHtml = generic.filter((o) => o.kind !== 'record').map(renderGenericObject).join('');
-  const insightsHtml = otherInsights.map((o) => renderDeskObject(o)).join('');
-  const tablesHtml = primaryTables.map((o) => renderTableObject(o)).join('');
-  const panesHtml =
-    panes.length > 0
-      ? `<div class="desk-split-row">${panes.map((o) => renderTableObject(o)).join('')}</div>`
-      : '';
-  return `<div class="desk-composition">${focusHtml}${recordsHtml}${insightsHtml}${tablesHtml}${genericHtml}${panesHtml}</div>`;
+  const byId = new Map(state.desk.map((o, i) => [o.id, { o, i }]));
+  const cell = (id: string) => {
+    const { o, i } = byId.get(id)!;
+    return `<div class="desk-cell size-${panelSize(o)}" data-cell="${esc(id)}">${renderPanelTools(o, i)}${renderDeskObject(o)}</div>`;
+  };
+  const rows = deskRows()
+    .map((row) => {
+      if (row.kind === 'full') return `<div class="desk-row is-full">${row.slots.map((sl) => (sl.kind === 'panel' ? cell(sl.id) : '')).join('')}</div>`;
+      if (row.kind === 'quarters') return `<div class="desk-row is-quarters">${row.slots.map((sl) => (sl.kind === 'panel' ? cell(sl.id) : '')).join('')}</div>`;
+      return `<div class="desk-row is-halves">${row.slots
+        .map((sl) => (sl.kind === 'panel' ? cell(sl.id) : `<div class="desk-stack">${sl.ids.map(cell).join('')}</div>`))
+        .join('')}</div>`;
+    })
+    .join('');
+  return `<div class="desk-composition">${rows}</div>`;
 }
 
 function renderMessage(m: Message): string {
@@ -2571,7 +2783,8 @@ function render(): void {
   bind();
   if (pendingDeskScroll && state.deskMode !== 'roster') {
     pendingDeskScroll = false;
-    scrollDeskToLatest();
+    scrollDeskToLatest(pendingScrollTarget);
+    pendingScrollTarget = null;
   }
 }
 
@@ -2935,6 +3148,31 @@ function bind(): void {
 
   app.querySelector('.modal-card')?.addEventListener('click', (e) => e.stopPropagation());
 
+  app.querySelectorAll<HTMLButtonElement>('[data-panel-move]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      ops.arrangeDesk({ move: { panel: btn.dataset.panelMove!, dir: btn.dataset.dir === '-1' ? -1 : 1 } });
+      app.querySelector<HTMLElement>(`[data-panel-move="${CSS.escape(btn.dataset.panelMove!)}"][data-dir="${btn.dataset.dir}"]`)?.focus();
+    });
+  });
+
+  app.querySelectorAll<HTMLButtonElement>('[data-panel-size]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      ops.arrangeDesk({ sizes: [{ panel: btn.dataset.panelSize!, size: btn.dataset.size as PanelSize }] });
+    });
+  });
+
+  app.querySelectorAll<HTMLButtonElement>('[data-list-page]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.listPage!;
+      const page = Number(btn.dataset.page);
+      state.desk = state.desk.map((o) => (o.kind === 'list' && o.id === id ? { ...o, page } : o));
+      render();
+    });
+  });
+
   app.querySelectorAll<HTMLElement>('[data-related-list]').forEach((chip) => {
     chip.addEventListener('click', () => {
       ops.listEntities(chip.dataset.relatedList!, [], undefined, {
@@ -3019,5 +3257,31 @@ function bind(): void {
     });
   });
 }
+
+// Chart hover tooltip — one floating element driven by data-tip on chart hit targets.
+const chartTip = document.createElement('div');
+chartTip.className = 'chart-tip';
+chartTip.hidden = true;
+document.body.append(chartTip);
+document.addEventListener('mousemove', (e) => {
+  const hit = (e.target as Element | null)?.closest?.('[data-tip]') as HTMLElement | SVGElement | null;
+  const tip = hit?.getAttribute('data-tip');
+  if (!tip) {
+    chartTip.hidden = true;
+    return;
+  }
+  const [head, ...rest] = tip.split('\n');
+  chartTip.replaceChildren();
+  const strong = document.createElement('strong');
+  strong.textContent = head ?? '';
+  chartTip.append(strong, rest.join('\n'));
+  chartTip.hidden = false;
+  const pad = 14;
+  const { innerWidth: vw, innerHeight: vh } = window;
+  const r = chartTip.getBoundingClientRect();
+  chartTip.style.left = `${Math.min(e.clientX + pad, vw - r.width - 8)}px`;
+  chartTip.style.top = `${Math.min(e.clientY + pad, vh - r.height - 8)}px`;
+});
+
 
 render();
