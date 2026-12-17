@@ -7,6 +7,7 @@ import type { TreatyObject, ViewState } from './data.ts';
 import type { TableDeskObject } from './desk.ts';
 import { TREATY_VIEW_CATALOG, recipe, type FieldDef } from './schema.ts';
 import { esc } from './util.ts';
+import { caseSlot, filterBarSlots, headerSlot, modelRows, labelSlot, modelView, phField, tabSlot, ui } from './workspace/model-view.ts';
 
 export interface ObjectRenderOptions {
   showSettings?: boolean;
@@ -15,6 +16,8 @@ export interface ObjectRenderOptions {
   highlightDue?: boolean;
   /** Show empty-state recovery buttons (inert in gallery). */
   showEmptyActions?: boolean;
+  /** Gallery: render header chrome only (no residual / tabs / table). */
+  headerOnly?: boolean;
 }
 
 function cellClass(role: FieldDef['role'], extra?: string): string | undefined {
@@ -45,11 +48,12 @@ function emptyState(colspan: number, noun: string, opts: ObjectRenderOptions): s
 }
 
 function filterToolbar(viewId: ViewState['tab'], view: ViewState): string {
+  if (modelView.on) return filterBarSlots();
   const thresholds = view.thresholdsByView[viewId] ?? [];
   const chips: string[] = [];
   if (viewId === 'sections' && view.section) {
     chips.push(
-      `<label class="section-chip"><span class="section-chip-label">${esc(view.section)}</span></label>`,
+      `<label class="section-chip"><span class="section-chip-label">${modelView.on ? phField('section', 'name') : esc(view.section)}</span></label>`,
     );
   }
   for (const t of thresholds) {
@@ -96,7 +100,7 @@ function renderSections(obj: TreatyObject, view: ViewState, opts: ObjectRenderOp
                           : c.key === 'due'
                             ? r.due
                             : '';
-                return td(esc(val), cellClass(c.role, em));
+                return td(caseSlot('sections', c.key, esc(val)), cellClass(c.role, em));
               })
               .join('');
             return `<tr class="${r.status === 'Open' ? 'open' : ''}">${cells}</tr>`;
@@ -106,8 +110,8 @@ function renderSections(obj: TreatyObject, view: ViewState, opts: ObjectRenderOp
   return `${filterToolbar('sections', view)}
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join('')}</tr></thead>
-        <tbody>${body}</tbody>
+        <thead><tr>${cols.map((c) => `<th${c.role === 'measure' ? ' class="num"' : ''}>${headerSlot(c.label)}</th>`).join('')}</tr></thead>
+        <tbody>${modelRows(body, cols.length)}</tbody>
       </table>
     </div>`;
 }
@@ -122,7 +126,7 @@ function renderSignedLines(obj: TreatyObject, view: ViewState): string {
       const cells = cols
         .map((c) => {
           const val = r[c.key as keyof typeof r];
-          return td(esc(typeof val === 'string' ? val : '—'), cellClass(c.role));
+          return td(caseSlot('signed-lines', c.key, esc(typeof val === 'string' ? val : '—')), cellClass(c.role));
         })
         .join('');
       return `<tr>${cells}</tr>`;
@@ -132,8 +136,8 @@ function renderSignedLines(obj: TreatyObject, view: ViewState): string {
   return `${filterToolbar('signed-lines', view)}
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join('')}</tr></thead>
-        <tbody>${body}</tbody>
+        <thead><tr>${cols.map((c) => `<th${c.role === 'measure' ? ' class="num"' : ''}>${headerSlot(c.label)}</th>`).join('')}</tr></thead>
+        <tbody>${modelRows(body, cols.length)}</tbody>
       </table>
     </div>`;
 }
@@ -162,7 +166,7 @@ function renderContracts(obj: TreatyObject, view: ViewState, opts: ObjectRenderO
                   c.key === 'lossRatioPct' || c.key === 'lossRatio'
                     ? r.lossRatio
                     : (r[c.key as keyof typeof r] as string | undefined);
-                return td(esc(val ?? '—'), cellClass(c.role));
+                return td(caseSlot('contracts', c.key, esc(val ?? '—')), cellClass(c.role));
               })
               .join('');
             return `<tr>${cells}</tr>`;
@@ -172,10 +176,24 @@ function renderContracts(obj: TreatyObject, view: ViewState, opts: ObjectRenderO
   return `${filterToolbar('contracts', view)}
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join('')}</tr></thead>
-        <tbody>${body}</tbody>
+        <thead><tr>${cols.map((c) => `<th${c.role === 'measure' ? ' class="num"' : ''}>${headerSlot(c.label)}</th>`).join('')}</tr></thead>
+        <tbody>${modelRows(body, cols.length)}</tbody>
       </table>
     </div>`;
+}
+
+/** Table / toolbar body only — for embedding under a sub-object head. */
+export function renderObjectTableBody(
+  table: TableDeskObject,
+  obj: TreatyObject,
+  opts: ObjectRenderOptions = {},
+): string {
+  const view = table.view;
+  const tab = view.tab;
+  if (tab === 'sections') return renderSections(obj, view, opts);
+  if (tab === 'signed-lines') return renderSignedLines(obj, view);
+  if (tab === 'contracts') return renderContracts(obj, view, opts);
+  return `<p class="residual">Statements view</p>`;
 }
 
 /** Render an Object desk card for gallery or desk. */
@@ -191,25 +209,17 @@ export function renderObjectWidget(
   const showSettings = opts.showSettings !== false;
   const showRemove = opts.showRemove === true;
 
-  const tableBody =
-    tab === 'sections'
-      ? renderSections(obj, view, opts)
-      : tab === 'signed-lines'
-        ? renderSignedLines(obj, view)
-        : tab === 'contracts'
-          ? renderContracts(obj, view, opts)
-          : `<p class="residual">Statements view</p>`;
+  const tableBody = renderObjectTableBody(table, obj, opts);
 
-  return `<section class="display-object${table.title ? ' is-pane' : ''}" data-table-id="${esc(table.id)}">
-    <div class="display-head">
+  const header = `<div class="display-head">
       <div>
-        <h3>${esc(heading)}</h3>
+        <h3>${modelView.on ? phField('contract', 'name') : esc(heading)}</h3>
         ${
           showChrome
             ? `<div class="pills">
-          <span class="pill">Signed line (blended) <span class="pill--num">${esc(obj.signedLineBlended)}</span></span>
-          <span class="pill">Settlement: ${esc(obj.settlement)}</span>
-          <span class="pill">${esc(obj.period)}</span>
+          <span class="pill">${labelSlot('Signed line (blended)')} <span class="pill--num">${modelView.on ? phField('contract', 'signedLineBlended') : esc(obj.signedLineBlended)}</span></span>
+          <span class="pill">${modelView.on ? `${ui('label', 'Settlement')} ${phField('contract', 'settlementBasis')}` : `Settlement: ${esc(obj.settlement)}`}</span>
+          <span class="pill">${modelView.on ? `${ui('label', 'Period')} ${phField('contract', 'period')}` : esc(obj.period)}</span>
         </div>`
             : `<div class="pills"><span class="pill">${esc(obj.label)}</span></div>`
         }
@@ -230,12 +240,21 @@ export function renderObjectWidget(
             : ''
         }
       </div>
-    </div>
+    </div>`;
+
+  if (opts.headerOnly) {
+    return `<section class="display-object${table.title ? ' is-pane' : ''}" data-table-id="${esc(table.id)}">
+    ${header}
+  </section>`;
+  }
+
+  return `<section class="display-object${table.title ? ' is-pane' : ''}" data-table-id="${esc(table.id)}">
+    ${header}
     ${
       showChrome
         ? `<div class="residual">
-      <strong>${esc(obj.residualNote)}</strong>
-      <span class="scale">${esc(obj.residualScale)}</span>
+      <strong>${modelView.on ? ui('summary', obj.residualNote) : esc(obj.residualNote)}</strong>
+      ${modelView.on ? '' : `<span class="scale">${esc(obj.residualScale)}</span>`}
     </div>`
         : ''
     }
@@ -245,7 +264,7 @@ export function renderObjectWidget(
       ${TREATY_VIEW_CATALOG.filter((v) => view.enabledViews.has(v.id))
         .map(
           (v) =>
-            `<button type="button" role="tab" class="view-tab${tab === v.id ? ' active' : ''}" aria-selected="${tab === v.id}" disabled>${esc(v.label)}</button>`,
+            `<button type="button" role="tab" class="view-tab${tab === v.id ? ' active' : ''}" aria-selected="${tab === v.id}" disabled>${tabSlot(v.id, v.label)}</button>`,
         )
         .join('')}
     </div>`
@@ -253,4 +272,33 @@ export function renderObjectWidget(
     }
     ${tableBody}
   </section>`;
+}
+
+/** Isolated object-part fragments for the gallery parts page. */
+export function renderObjectPartThresholdChip(label = 'lossRatio > 10%'): string {
+  return `<span class="threshold-chip">${esc(label)}</span>`;
+}
+
+export function renderObjectPartSectionChip(section: string): string {
+  return `<label class="section-chip"><span class="section-chip-label">${esc(section)}</span></label>`;
+}
+
+export function renderObjectPartViewTabs(
+  tabs: { id: string; label: string; active?: boolean }[],
+): string {
+  return `<div class="view-tabs" role="tablist">
+    ${tabs
+      .map(
+        (t) =>
+          `<button type="button" role="tab" class="view-tab${t.active ? ' active' : ''}" aria-selected="${!!t.active}" disabled>${tabSlot(t.id, t.label)}</button>`,
+      )
+      .join('')}
+  </div>`;
+}
+
+export function renderObjectPartParentChip(label: string): string {
+  return `<span class="parent-chip" title="Parent object">
+    <span class="parent-chip-arrow" aria-hidden="true">↑</span>
+    <span class="parent-chip-label">${esc(label)}</span>
+  </span>`;
 }
