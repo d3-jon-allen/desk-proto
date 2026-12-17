@@ -9,9 +9,23 @@
  * two types (shortest path, either direction).
  */
 
-import { ATTENTION, TREATIES } from '../data.ts';
-import { residualCalc, type CalculationBlock } from '../insight.ts';
-import { CLAIMS, MEMBERS, POLICIES, REFERRALS, REINSURERS, TREATY_REINSURER } from './book.ts';
+import { ATTENTION } from '../data.ts';
+import { residualCalc, type CalcPart, type CalculationBlock } from '../insight.ts';
+import { CLAIMS, MEMBERS, POLICIES, REFERRALS, REINSURERS } from './book.ts';
+import {
+  BROKERS,
+  CARRIERS,
+  CONTRACTS,
+  PARTICIPATIONS,
+  REINSURER_VIEW,
+  SECTIONS,
+  STATEMENTS,
+  STATEMENT_LINES,
+  TRANSACTIONS,
+  TREATIES2,
+  latestStatement,
+  waterfall,
+} from './reinsurance.ts';
 import { ENTITY_TYPES, entityType, joinPath, resolveFieldPath, type LinkEdge } from './entity.ts';
 
 export type FilterOp = '=' | '!=' | '>' | '>=' | '<' | '<=' | 'contains';
@@ -63,84 +77,53 @@ export interface DataSource {
   aggregate(type: string, measure: string, agg: 'sum' | 'count' | 'avg', filters: Filter[], segmentBy?: string, related?: Related): BreakdownRow[];
 }
 
-/** '€1,240,000' → 1240000; '€12.3M' → 12300000; '0' → 0. */
-function parseMoney(s: string): number {
-  const m = s.replace(/,/g, '').match(/(-|−)?[^\d]*([\d.]+)\s*([KkMm])?/);
-  if (!m) return 0;
-  const n = Number(m[2]) * (m[3]?.toUpperCase() === 'M' ? 1e6 : m[3]?.toUpperCase() === 'K' ? 1e3 : 1);
-  return m[1] ? -n : n;
-}
-
-function currencySymbol(s: string): string {
-  const m = s.match(/^[−-]?([^\d\s]+)/);
-  return m ? m[1]! : '';
-}
-
 // ---------------------------------------------------------------------------
 // Raw records (stored fields only), indexed by type and id.
 // ---------------------------------------------------------------------------
 
+const REINSURER_NAME = new Map(REINSURERS.map((r) => [r.id, r.name]));
+/** Legacy case view id → reinsurer (issues point at a view). */
+const VIEW_REINSURER = new Map(Object.entries(REINSURER_VIEW).map(([r, v]) => [v, r]));
+
 function rawRecords(): Record<string, EntityRecord[]> {
-  const treaties = Object.values(TREATIES);
+  const rec = (type: string, id: string, title: string, values: Record<string, string | number>): EntityRecord => ({ type, id, title, values });
+  const sectionName = (id: string) => SECTIONS.find((x) => x.id === id)?.name.replace(' - ', ' – ') ?? id;
   return {
-    issue: ATTENTION.map((a) => ({
-      type: 'issue',
-      id: a.id,
-      title: a.title,
-      values: { id: a.id, kind: a.kind, title: a.title, detail: a.detail, treaty: a.objectId ?? '' },
-    })),
-    reinsurer: REINSURERS.map((r) => ({ type: 'reinsurer', id: r.id, title: r.name, values: { id: r.id, name: r.name } })),
-    treaty: treaties.map((t) => ({
-      type: 'treaty',
-      id: t.id,
-      title: t.label,
-      values: {
-        id: t.id,
-        reinsurer: TREATY_REINSURER[t.id] ?? '',
-        label: t.label,
-        period: t.period,
-        settlement: t.settlement,
-        signedLineBlended: t.signedLineBlended,
-      },
-    })),
-    section: treaties.flatMap((t) =>
-      t.sections.map((s) => ({
-        type: 'section',
-        id: `${t.id}/${s.section}`,
-        title: `${REINSURERS.find((r) => r.id === TREATY_REINSURER[t.id])?.name ?? t.label} · ${s.section.replace(' - ', ' – ')}`,
-        values: {
-          treaty: t.id,
-          section: s.section,
-          status: s.status,
-          itd: parseMoney(s.itd),
-          previous: parseMoney(s.previous),
-          due: parseMoney(s.due),
-          _sym: currencySymbol(s.itd),
-        },
-      })),
+    issue: ATTENTION.map((a) => {
+      const reinsurer = a.objectId ? VIEW_REINSURER.get(a.objectId) : undefined;
+      return rec('issue', a.id, a.title, {
+        id: a.id,
+        kind: a.kind,
+        title: a.title,
+        detail: a.detail,
+        statement: reinsurer ? (latestStatement(reinsurer) ?? '') : '',
+      });
+    }),
+    broker: BROKERS.map((b) => rec('broker', b.id, b.name, { ...b })),
+    carrier: CARRIERS.map((c) => rec('carrier', c.id, c.name, { ...c })),
+    reinsurer: REINSURERS.map((r) => rec('reinsurer', r.id, r.name, { id: r.id, name: r.name })),
+    treaty: TREATIES2.map((t) => rec('treaty', t.id, t.name, { ...t })),
+    contract: CONTRACTS.map((c) => rec('contract', c.id, c.name, { ...c })),
+    section: SECTIONS.map((x) =>
+      rec('section', x.id, `${CONTRACTS.find((c) => c.id === x.contract)?.name ?? x.contract} · ${sectionName(x.id)}`, { ...x, title: sectionName(x.id), _sym: '€' }),
     ),
-    contract: treaties.flatMap((t) =>
-      t.contracts.map((c, i) => ({
-        type: 'contract',
-        id: `${t.id}/c${i + 1}`,
-        title: `${c.reinsured} · ${c.section}`,
-        values: {
-          treaty: t.id,
-          reinsured: c.reinsured,
-          section: c.section,
-          currency: c.currency,
-          signedLine: Number(c.signedLine.replace('%', '')),
-          subjectPremium: parseMoney(c.subjectPremium),
-          cedingCommission: parseMoney(c.cedingCommission),
-          lossRatio: c.lossRatioPct,
-          _sym: currencySymbol(c.subjectPremium),
-        },
-      })),
+    participation: PARTICIPATIONS.map((p) =>
+      rec('participation', p.id, `${REINSURER_NAME.get(p.reinsurer) ?? p.reinsurer} · ${sectionName(p.section)}`, {
+        ...p,
+        title: `${REINSURER_NAME.get(p.reinsurer) ?? p.reinsurer} · ${sectionName(p.section)}`,
+        _sym: '€',
+      }),
     ),
-    member: MEMBERS.map((m) => ({ type: 'member', id: m.id, title: m.name, values: { ...m } })),
-    policy: POLICIES.map((p) => ({ type: 'policy', id: p.policyNumber, title: p.insured, values: { ...p } })),
-    claim: CLAIMS.map((c) => ({ type: 'claim', id: c.claimNumber, title: c.claimNumber, values: { ...c } })),
-    referral: REFERRALS.map((r) => ({ type: 'referral', id: r.referralKey, title: r.insured, values: { ...r } })),
+    statement: STATEMENTS.map((x) => rec('statement', x.id, x.name, { ...x })),
+    'statement-line': STATEMENT_LINES.map((l) => {
+      const title = `${STATEMENTS.find((x) => x.id === l.statement)?.name ?? l.statement} · ${sectionName(l.section)}`;
+      return rec('statement-line', l.id, title, { ...l, title, _sym: l.sym });
+    }),
+    transaction: TRANSACTIONS.map((t) => rec('transaction', t.code, t.code, { ...t })),
+    member: MEMBERS.map((m) => rec('member', m.id, m.name, { ...m })),
+    policy: POLICIES.map((p) => rec('policy', p.policyNumber, p.insured, { ...p })),
+    claim: CLAIMS.map((c) => rec('claim', c.claimNumber, c.claimNumber, { ...c })),
+    referral: REFERRALS.map((r) => rec('referral', r.referralKey, r.insured, { ...r })),
   };
 }
 
@@ -198,16 +181,37 @@ function sumOf(type: string, ids: Set<string>, field: string): number {
 
 function fillDerived(): void {
   const rel = (t: string, id: string, target: string) => relatedIds(t, id, target).ids;
-  for (const r of RECORDS.reinsurer!) {
-    const policies = rel('reinsurer', r.id, 'policy');
-    r.values.treaties = rel('reinsurer', r.id, 'treaty').size;
-    r.values.openSections = [...rel('reinsurer', r.id, 'section')].filter((s) => getRaw('section', s)?.values.status === 'Open').length;
-    r.values.members = rel('reinsurer', r.id, 'member').size;
-    r.values.policies = policies.size;
-    r.values.cededGwp = sumOf('policy', policies, 'gwp');
+  // Waterfall per participation first: reinsurer / section / contract totals build on it.
+  for (const r of RECORDS.participation!) {
+    const p = PARTICIPATIONS.find((x) => x.id === r.id)!;
+    Object.assign(r.values, waterfall(p));
   }
-  for (const t of RECORDS.treaty!) {
-    t.values.openSections = [...rel('treaty', t.id, 'section')].filter((s) => getRaw('section', s)?.values.status === 'Open').length;
+  for (const r of RECORDS.section!) {
+    const parts = rel('section', r.id, 'participation');
+    r.values.cededPremium = Number(r.values.subjectPremium) * (Number(r.values.cessionRate) / 100);
+    r.values.participations = parts.size;
+  }
+  for (const r of RECORDS.contract!) {
+    const sections = rel('contract', r.id, 'section');
+    const subject = sumOf('section', sections, 'subjectPremium');
+    const panelSubject = sumOf('participation', rel('contract', r.id, 'participation'), 'subjectPremium');
+    r.values.subjectPremium = subject;
+    r.values.sections = sections.size;
+    // Blended signed line: the panel's share of the contract's subject premium.
+    r.values.signedLineBlended = subject ? (panelSubject / subject) * 100 : 0;
+  }
+  for (const r of RECORDS.treaty!) r.values.contracts = rel('treaty', r.id, 'contract').size;
+  for (const r of RECORDS.broker!) r.values.treaties = rel('broker', r.id, 'treaty').size;
+  for (const r of RECORDS.carrier!) {
+    r.values.sections = rel('carrier', r.id, 'section').size;
+    r.values.members = rel('carrier', r.id, 'member').size;
+  }
+  for (const r of RECORDS.reinsurer!) {
+    const parts = rel('reinsurer', r.id, 'participation');
+    r.values.participations = parts.size;
+    r.values.openTieOuts = [...rel('reinsurer', r.id, 'statement-line')].filter((l) => getRaw('statement-line', l)?.values.tieOut === 'Open').length;
+    r.values.cededPremium = sumOf('participation', parts, 'cededPremium');
+    r.values.netCash = sumOf('participation', parts, 'netCash');
   }
   for (const m of RECORDS.member!) {
     const policies = rel('member', m.id, 'policy');
@@ -296,10 +300,10 @@ export function formatValue(
   }
   if (field?.link) return getRaw(field.link, String(value))?.title ?? String(value);
   const format = field?.format ?? 'text';
-  if (format === 'usd' || format === 'money') {
+  if (format === 'usd' || format === 'eur' || format === 'money') {
     const n = Number(value);
     if (n === 0) return '—';
-    const sym = format === 'usd' ? '$' : String(rec?.values._sym ?? '');
+    const sym = format === 'usd' ? '$' : format === 'eur' ? '€' : String(rec?.values._sym ?? '');
     if (opts.compact) return shortMoney(sym, n);
     return `${n < 0 ? '−' : ''}${sym}${Math.abs(n).toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
   }
@@ -367,23 +371,51 @@ export const dataSource: DataSource = {
   metric(name, type, id) {
     const rec = getRaw(type, id);
     if (!rec) throw new Error(`No ${type} "${id}".`);
-    if (name === 'residual_share' && type === 'section') {
+    if (name === 'residual_share' && type === 'statement-line') {
       const sym = String(rec.values._sym);
       const due = Number(rec.values.due);
       const itd = Number(rec.values.itd);
       const share = itd ? `${((due / itd) * 100).toFixed(1)}%` : '—';
       return { label: 'Residual / ITD', value: share, calc: residualCalc(shortMoney(sym, due), shortMoney(sym, itd), share) };
     }
+    if (name === 'net_cash' && ['participation', 'section', 'reinsurer', 'contract'].includes(type)) {
+      // The premium waterfall: ceded premium less deductions = net cash to reinsurer(s).
+      const parts = type === 'participation' ? new Set([id]) : relatedIds(type, id, 'participation').ids;
+      const sum = (f: string) => sumOf('participation', parts, f);
+      const net = sum('netCash');
+      const term = (label: string, v: number, role: 'input' | 'output' = 'input') => ({ kind: 'term' as const, label, value: shortMoney('€', v), role });
+      const minus: CalcPart = { kind: 'op', symbol: '−' };
+      return {
+        label: 'Net cash to reinsurer',
+        value: shortMoney('€', net),
+        calc: {
+          type: 'calculation',
+          parts: [
+            term('Ceded premium', sum('cededPremium')),
+            minus,
+            term('Ceding commission', sum('cedingCommission')),
+            minus,
+            term('Brokerage', sum('brokerage')),
+            minus,
+            term('FET', sum('fet')),
+            minus,
+            term('Funds withheld', sum('fundsWithheld')),
+            { kind: 'op', symbol: '=' } as CalcPart,
+            term('Net cash', net, 'output'),
+          ],
+        },
+      };
+    }
     if (name === 'rate_on_line' && type === 'policy') {
       return ratioCalc('GWP', Number(rec.values.gwp), 'Limit', Number(rec.values.limit), 'Rate on line');
     }
-    if (name === 'loss_ratio' && ['policy', 'member', 'treaty', 'reinsurer'].includes(type)) {
+    if (name === 'loss_ratio' && ['policy', 'member', 'carrier'].includes(type)) {
       const policies = type === 'policy' ? new Set([id]) : relatedIds(type, id, 'policy').ids;
       const claims = relatedIds(type, id, 'claim').ids;
       return ratioCalc('Incurred', sumOf('claim', claims, 'incurred'), 'GWP', sumOf('policy', policies, 'gwp'), 'Loss ratio');
     }
     throw new Error(
-      `Metric "${name}" is not available for ${type}. Available: residual_share (section), rate_on_line (policy), loss_ratio (policy, member, treaty, reinsurer).`,
+      `Metric "${name}" is not available for ${type}. Available: residual_share (statement-line), net_cash (participation, section, reinsurer, contract), rate_on_line (policy), loss_ratio (policy, member, carrier).`,
     );
   },
 

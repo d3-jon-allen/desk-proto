@@ -48,14 +48,17 @@ import {
   type ViewId,
 } from './schema.ts';
 import { esc } from './util.ts';
+import { renderGallery } from './gallery.ts';
 import type { Message, MessagePart } from './message.ts';
 import { PERMANENT_SAMPLE_ERRORS, agentRules, loadSample, type SampleError, type SampleFn, type SampleTool, type SampleTurn } from './agent/claude.ts';
 import { buildTools, type WorkspaceOps } from './agent/tools.ts';
 import { dataSource, formatValue, type Filter, type Related, type Sort } from './workspace/datasource.ts';
 import { entityField, entityType, resolveFieldPath } from './workspace/entity.ts';
 import { TODAY_ISO } from './workspace/book.ts';
+import { REINSURER_VIEW, latestStatement } from './workspace/reinsurance.ts';
 import { ACTIVE_SCOPE } from './workspace/scope.ts';
-import { renderList, renderRecord, renderWidget } from './workspace/templates.ts';
+import { renderList, renderRecord, renderWidget, slotCalc } from './workspace/templates.ts';
+import { caseSlot, headerSlot, labelSlot, modelRows, modelView, ph, phField, filterBarSlots, renderModelLegend, tabSlot, ui } from './workspace/model-view.ts';
 import { describePosition, packRows, PANEL_SIZES, type PanelSize, type Placement, type Row } from './workspace/layout.ts';
 import { premiumBands, retention, trend, TREND_MEASURES, type TrendMeasure } from './workspace/ledger.ts';
 
@@ -122,6 +125,8 @@ interface AppState {
   drawerCustomTo: string;
   /** Multi-select for bulk clear. */
   drawerSelected: string[];
+  /** Show each value as its object-model slot instead of sample data. */
+  modelView: boolean;
   demo: {
     sawResidualPct: boolean;
     sawZoomOut: boolean;
@@ -218,6 +223,7 @@ const state: AppState = {
   drawerCustomFrom: '',
   drawerCustomTo: '',
   drawerSelected: [],
+  modelView: false,
   demo: emptyDemo(),
 };
 
@@ -964,14 +970,16 @@ function scriptedReply(userTextIn: string): void {
 
   // --- Entity intents (generic): resolve what the user points at, then join from it. ---
   const records = genericObjects().filter((o): o is RecordDeskObject => o.kind === 'record');
-  /** What "this" can mean on the desk: a record (by type word if given), else the case section, else the case treaty. */
+  /** What "this" can mean on the desk: a record (by type word if given), else the case participation, else the case statement. */
   const deskAnchor = (): Related | null => {
     const rec = records.find((o) => q.includes(`this ${entityType(o.entityType).label.toLowerCase()}`)) ?? records[0];
     if (rec) return { type: rec.entityType, id: rec.entityId };
     const sec = primarySection();
-    if (sec) return { type: 'section', id: `${sec.treatyId}/${sec.section}` };
+    if (sec) return { type: 'statement-line', id: lineIdFor(sec.treatyId, sec.section) };
     const tid = caseTreatyId();
-    return tid ? { type: 'treaty', id: tid } : null;
+    const reinsurer = tid ? VIEW_REINSURER.get(tid) : undefined;
+    const stmt = reinsurer ? latestStatement(reinsurer) : undefined;
+    return stmt ? { type: 'statement', id: stmt } : null;
   };
   const named = [...dataSource.list('reinsurer'), ...dataSource.list('member')].find((r) =>
     new RegExp(`\\b${r.title.toLowerCase().split(' ')[0]}\\b`).test(q),
@@ -988,33 +996,25 @@ function scriptedReply(userTextIn: string): void {
       ['claim', 'claims'],
       ['referral', 'referrals'],
       ['member', 'members'],
-      ['contract', 'contracts'],
+      ['statement-line', 'statement lines'],
+      ['participation', 'participations'],
+      ['transaction', 'transactions'],
+      ['statement', 'statements'],
       ['policy', 'policies'],
     ] as const
   ).find(([, word]) => q.includes(word))?.[0];
 
-  // Loss ratio per section → the open treaty's contract lines, averaged by their section.
+  // Loss ratio per section → the contract's sections (section = signed line, LR is a section measure).
   if (q.includes('loss ratio') || /\blr\b/.test(q)) {
-    const treatyId =
-      caseTreatyId() ?? (anchor ? dataSource.related(anchor.type, anchor.id, 'treaty').records[0]?.id : undefined);
-    if (treatyId && (q.includes('section') || q.includes('treaty'))) {
-      const contracts = dataSource.related('treaty', treatyId, 'contract').records;
-      if (contracts.length === 0) {
-        say(`${dataSource.get('treaty', treatyId)!.title} has no contract lines, so there are no loss ratios to show.`);
-        return;
-      }
-      ops.addWidget('breakdown', { entity_type: 'contract', measure: 'lossRatio', agg: 'avg', segment_by: 'section', filters: [], related: { type: 'treaty', id: treatyId } }, []);
-      const focus = primarySection();
-      const hasFocus = focus && contracts.some((c) => c.values.section === focus.section);
-      say(
-        `Average loss ratio by section for ${dataSource.get('treaty', treatyId)!.title} is on the desk, from its ${contracts.length} contract lines.` +
-          (focus && !hasFocus
-            ? ` Contracts use their own section labels, so ${focus.section.replace(' - ', ' – ')} has no loss ratio row of its own.`
-            : ''),
-      );
+    const contractId =
+      (caseTreatyId() ? 'WAQS-2025' : undefined) ??
+      (anchor ? dataSource.related(anchor.type, anchor.id, 'contract').records[0]?.id : undefined);
+    if (contractId && (q.includes('section') || q.includes('treaty') || q.includes('contract'))) {
+      ops.addWidget('breakdown', { entity_type: 'section', measure: 'lossRatio', agg: 'avg', segment_by: 'name', filters: [], related: { type: 'contract', id: contractId } }, []);
+      say(`Loss ratio by section for ${dataSource.get('contract', contractId)!.title} is on the desk.`);
       return;
     }
-    if (anchor && ['policy', 'member', 'treaty', 'reinsurer'].includes(anchor.type)) {
+    if (anchor && ['policy', 'member', 'carrier'].includes(anchor.type)) {
       const m = dataSource.metric('loss_ratio', anchor.type, anchor.id);
       say(`Loss ratio for ${titleOf(anchor)}.`, [
         { type: 'calc', calc: m.calc, apply: { type: 'add-metric-widget', metric: 'loss_ratio', entityType: anchor.type, entityId: anchor.id } },
@@ -1049,9 +1049,9 @@ function scriptedReply(userTextIn: string): void {
         : q.includes('in force') || q.includes('policy count') || q.includes('policies')
           ? 'policies_in_force'
           : 'gwp_written';
-    const segment = q.includes('line of business') || q.includes('by lob') ? 'lob' : q.includes('by member') ? 'member' : q.includes('by reinsurer') ? 'treaty.reinsurer' : undefined;
+    const segment = q.includes('line of business') || q.includes('by lob') ? 'lob' : q.includes('by member') ? 'member' : q.includes('by carrier') ? 'member.carrier' : undefined;
     ops.addWidget('trend', { related, filters: [], measure, segment_by: segment, cumulative: q.includes('cumulative') }, []);
-    say(`${TREND_MEASURES[measure].label} by month${segment ? `, split by ${segment === 'lob' ? 'line of business' : segment === 'member' ? 'member' : 'reinsurer'},` : ''}${scoped} is on the desk.`);
+    say(`${TREND_MEASURES[measure].label} by month${segment ? `, split by ${segment === 'lob' ? 'line of business' : segment === 'member' ? 'member' : 'carrier'},` : ''}${scoped} is on the desk.`);
     return;
   }
 
@@ -1213,10 +1213,10 @@ function scriptedReply(userTextIn: string): void {
     return;
   }
 
-  const sectionId = `${tid}/A - EU`;
+  const sectionId = lineIdFor(tid, 'A - EU');
   const residualCalcPart = (): MessagePart => ({
     type: 'calc',
-    calc: dataSource.metric('residual_share', 'section', sectionId).calc,
+    calc: dataSource.metric('residual_share', 'statement-line', sectionId).calc,
     apply: { type: 'show-residual-insight' },
   });
 
@@ -1238,7 +1238,7 @@ function scriptedReply(userTextIn: string): void {
       patchCaseSection({ highlightDue: true });
       flashDesk('residual');
     } else {
-      ops.showField('section', sectionId, 'due');
+      ops.showField('statement-line', sectionId, 'due');
     }
     say('Material enough to chase (tolerance €1).', [residualCalcPart()]);
     return;
@@ -1251,9 +1251,9 @@ function scriptedReply(userTextIn: string): void {
     (q.includes('allianz') && (q.includes('residual') || q.includes('open') || q.includes('compare')))
   ) {
     state.demo.sawPortfolio = true;
-    const open = dataSource.list('section', [{ field: 'status', op: '=', value: 'Open' }]);
-    say(`Open sections on your panel: ${open.map((r) => r.title).join(', ')}. Allianz is tied.`, [
-      { type: 'chip', label: 'Open sections · panel', value: String(open.length) },
+    const open = dataSource.list('statement-line', [{ field: 'tieOut', op: '=', value: 'Open' }]);
+    say(`Open tie-outs on the panel: ${open.map((r) => r.title).join(', ')}. Allianz is tied.`, [
+      { type: 'chip', label: 'Open tie-outs · panel', value: String(open.length) },
     ]);
     return;
   }
@@ -1269,7 +1269,7 @@ function scriptedReply(userTextIn: string): void {
     (q.includes('open too') && q.includes('section'));
 
   if (wantsContext || wantsPeerSections) {
-    ops.addWidget('table', { entity_type: 'treaty', entity_id: tid, view: 'sections' }, []);
+    ops.addWidget('table', { entity_type: 'statement', entity_id: latestStatement(VIEW_REINSURER.get(tid)!) ?? '', view: 'tie-out' }, []);
     say(
       wantsContext
         ? 'Here’s the rest of the treaty around this break — A – EU is the only open section; Due is the outlier.'
@@ -1279,8 +1279,8 @@ function scriptedReply(userTextIn: string): void {
   }
 
   if (q.includes('signed line') && !q.includes('contract')) {
-    ops.addWidget('table', { entity_type: 'treaty', entity_id: tid, view: 'signed-lines' }, []);
-    say("I've turned on the Signed lines view for this treaty.");
+    ops.addWidget('table', { entity_type: 'statement', entity_id: latestStatement(VIEW_REINSURER.get(tid)!) ?? '', view: 'sections' }, []);
+    say("I've turned on the Sections tab (signed lines) for this statement.");
     return;
   }
 
@@ -1291,7 +1291,7 @@ function scriptedReply(userTextIn: string): void {
   }
 
   if (q.includes('section') && (q.includes('a -') || q.includes('a–') || q.includes('eu'))) {
-    ops.showField('section', sectionId, 'due');
+    ops.showField('statement-line', sectionId, 'due');
     say('Back on section A – EU.');
     return;
   }
@@ -1349,14 +1349,42 @@ function openTreatyContext(treatyId: string): void {
   }
 }
 
-function splitSectionId(id: string): { treatyId: string; section: string } {
-  const i = id.indexOf('/');
-  if (i < 0) throw new Error(`Section ids look like "tor-qs-2025/A - EU", got "${id}".`);
-  return { treatyId: id.slice(0, i), section: id.slice(i + 1) };
+// --- Reinsurance model ↔ case views. A case view (data.ts TREATIES key) shows one
+// reinsurer's latest statement on the contract; its section cards are that
+// statement's lines (statement × section), where the tie-out lives.
+const VIEW_REINSURER = new Map(Object.entries(REINSURER_VIEW).map(([r, v]) => [v, r]));
+
+/** Statement line id → the case view and section name its card renders from; undefined when its statement isn't the latest. */
+function lineCase(id: string): { view: string; section: string } | undefined {
+  const rec = dataSource.get('statement-line', id);
+  if (!rec) throw new Error(`No statement line "${id}". Ids look like "STMT-TOR-2026Q1/A - EU".`);
+  const view = statementView(String(rec.values.statement));
+  if (!view) return undefined;
+  const section = dataSource.get('section', String(rec.values.section))!.values.name as string;
+  return { view, section };
 }
 
-/** Entity types that belong on a treaty case desk; anything else parks the case. */
-const CASE_ENTITY_TYPES = new Set(['treaty', 'section', 'contract']);
+/** Case view + section name → the statement line on that reinsurer's latest statement (the inverse of lineCase). */
+function lineIdFor(view: string, section: string): string {
+  return `${latestStatement(VIEW_REINSURER.get(view) ?? view) ?? view}/${section}`;
+}
+
+/** The case view a statement opens, if it is its reinsurer's latest. */
+function statementView(id: string): string | undefined {
+  const rec = dataSource.get('statement', id);
+  return rec && rec.values.latest === 'Yes' ? REINSURER_VIEW[String(rec.values.reinsurer)] : undefined;
+}
+
+/** Agent-facing tab names → internal case view tabs. */
+const AGENT_VIEW: Record<string, ViewId> = {
+  'tie-out': 'sections',
+  sections: 'signed-lines',
+  participations: 'contracts',
+  transactions: 'statements',
+};
+
+/** Entity types that belong on a statement case desk; anything else parks the case. */
+const CASE_ENTITY_TYPES = new Set(['statement', 'statement-line', 'participation', 'section', 'transaction', 'contract', 'treaty', 'reinsurer']);
 
 /** "member.region" → "Member · Region" (labels along a link path). */
 function fieldPathLabel(type: string, path: string): string {
@@ -1433,8 +1461,12 @@ function shortName(id: string): string {
 }
 
 function describePanel(o: DeskObject): Record<string, unknown> {
-  if (o.kind === 'table') return { kind: 'table', entity: 'treaty', id: o.treatyId, view: o.view.tab };
-  if (o.kind === 'section') return { kind: 'section', id: `${o.treatyId}/${o.section}`, highlightDue: !!o.highlightDue };
+  if (o.kind === 'table') {
+    const reinsurer = VIEW_REINSURER.get(o.treatyId);
+    const tab = Object.entries(AGENT_VIEW).find(([, v]) => v === o.view.tab)?.[0] ?? o.view.tab;
+    return { kind: 'statement case table', statement: reinsurer ? latestStatement(reinsurer) : o.treatyId, tab };
+  }
+  if (o.kind === 'section') return { kind: 'tie-out card', statementLine: lineIdFor(o.treatyId, o.section), highlightDue: !!o.highlightDue };
   if (o.kind === 'insight') return { kind: 'insight', title: o.title };
   if (o.kind === 'record') return { kind: 'record', entity: o.entityType, id: o.entityId, highlight: o.highlight ?? null };
   if (o.kind === 'list') return { kind: 'list', entity: o.entityType, filters: o.filters, sort: o.sort ?? null, relatedTo: o.related ?? null, limit: o.limit ?? null };
@@ -1459,22 +1491,23 @@ const ops: WorkspaceOps = {
       focusIssue(ATTENTION.find((a) => a.id === id)!);
       return `Opened issue: ${rec.title}`;
     }
-    if (t.template === 'treaty-table') {
-      openTreatyContext(id);
-      if (state.deskMode === 'browse' && !state.desk.some((o) => o.kind === 'table' && o.treatyId === id)) {
-        const table = createTableObject(id);
+    const view = t.template === 'statement-case' ? statementView(id) : undefined;
+    if (view) {
+      openTreatyContext(view);
+      if (state.deskMode === 'browse' && !state.desk.some((o) => o.kind === 'table' && o.treatyId === view)) {
+        const table = createTableObject(view);
         state.desk = [table, ...state.desk];
         state.focusTableId = table.id;
       }
       render();
-      return `Opened treaty ${rec.title}${state.deskMode === 'focus' ? ` (case: ${currentItem()?.title})` : ''}.`;
+      return `Opened statement ${rec.title}${state.deskMode === 'focus' ? ` (case: ${currentItem()?.title})` : ''}.`;
     }
-    if (t.template === 'section-card') {
-      const { treatyId, section } = splitSectionId(id);
-      openTreatyContext(treatyId);
-      focusSectionOnDesk(treatyId, section, { highlightDue: false, keepTables: true });
+    const line = t.template === 'tie-out-card' ? lineCase(id) : undefined;
+    if (line) {
+      openTreatyContext(line.view);
+      focusSectionOnDesk(line.view, line.section, { highlightDue: false, keepTables: true });
       flashDesk('residual');
-      return `Section ${rec.title} is on the desk.`;
+      return `Tie-out card for ${rec.title} is on the desk.`;
     }
     const outcome = placeGeneric({ id: `record-${type}-${id}`, kind: 'record', entityType: type, entityId: id }, placement);
     return `${outcome} (${rec.title})`;
@@ -1483,16 +1516,16 @@ const ops: WorkspaceOps = {
   showField(type, id, field) {
     const t = entityType(type);
     entityField(type, field);
-    if (t.template === 'section-card') {
-      const { treatyId, section } = splitSectionId(id);
-      if (!dataSource.get(type, id)) throw new Error(`No section "${id}".`);
-      openTreatyContext(treatyId);
-      focusSectionOnDesk(treatyId, section, { highlightDue: field === 'due', keepTables: true });
+    const line = t.template === 'tie-out-card' ? lineCase(id) : undefined;
+    if (line) {
+      openTreatyContext(line.view);
+      focusSectionOnDesk(line.view, line.section, { highlightDue: field === 'due', keepTables: true });
       flashDesk('residual');
-      return field === 'due' ? `Highlighted Due on ${id}.` : `Section ${id} is on the desk; only Due can be highlighted on a section.`;
+      return field === 'due' ? `Highlighted Due on ${id}.` : `Tie-out card for ${id} is on the desk; only Due can be highlighted on it.`;
     }
-    if (t.template !== 'record') {
-      throw new Error(`Fields on ${type} can't be highlighted. Use show_entity, or show_field on a section.`);
+    const asRecord = t.template === 'record' || t.template === 'tie-out-card' || (t.template === 'statement-case' && !statementView(id));
+    if (!asRecord) {
+      throw new Error(`Fields on ${type} can't be highlighted. Use show_entity, or show_field on a statement line or record.`);
     }
     if (!dataSource.get(type, id)) throw new Error(`No ${type} "${id}".`);
     const outcome = placeGeneric({ id: `record-${type}-${id}`, kind: 'record', entityType: type, entityId: id, highlight: field });
@@ -1509,10 +1542,18 @@ const ops: WorkspaceOps = {
 
   addWidget(kind, cfg, chatParts) {
     if (kind === 'table') {
-      if (cfg.entity_type !== 'treaty' || !cfg.entity_id) throw new Error('table needs entity_type "treaty" and entity_id.');
-      const treatyId = cfg.entity_id;
-      const view = (cfg.view ?? 'sections') as ViewId;
-      if (!TREATY_VIEW_CATALOG.some((v) => v.id === view)) throw new Error(`Unknown view "${view}".`);
+      // A case table is a reinsurer's latest statement, shown by tab.
+      const treatyId =
+        cfg.entity_type === 'statement' && cfg.entity_id
+          ? statementView(cfg.entity_id)
+          : cfg.entity_type === 'reinsurer' && cfg.entity_id
+            ? REINSURER_VIEW[cfg.entity_id]
+            : undefined;
+      if (!treatyId) {
+        throw new Error('table needs entity_type "statement" (a reinsurer\'s latest statement) or "reinsurer", and entity_id.');
+      }
+      const view = AGENT_VIEW[cfg.view ?? 'tie-out'];
+      if (!view) throw new Error(`Unknown view "${cfg.view}". Use ${Object.keys(AGENT_VIEW).join(', ')}.`);
       openTreatyContext(treatyId);
       let table = state.desk.find((o): o is TableDeskObject => o.kind === 'table' && !o.title && o.treatyId === treatyId);
       if (!table) {
@@ -1528,13 +1569,13 @@ const ops: WorkspaceOps = {
       enabled.add(view);
       patchTableView(table.id, { tab: view, section: null, exploredPeers: true, enabledViews: enabled }, view === 'sections' ? 'section' : 'tab');
       markDeskScroll();
-      return `${recipe(view).label} table for ${treatyId} is on the desk.`;
+      return `${recipe(view).label} tab of ${shortName(table.id)} is on the desk.`;
     }
 
     if (kind === 'calculation') {
       if (!cfg.metric || !cfg.entity_type || !cfg.entity_id) throw new Error('calculation needs metric, entity_type and entity_id.');
       const m = dataSource.metric(cfg.metric, cfg.entity_type, cfg.entity_id);
-      const torResidual = cfg.metric === 'residual_share' && cfg.entity_id === 'tor-qs-2025/A - EU';
+      const torResidual = cfg.metric === 'residual_share' && cfg.entity_id === lineIdFor('tor-qs-2025', 'A - EU');
       if (cfg.metric === 'residual_share') state.demo.sawResidualPct = true;
       if (cfg.placement === 'chat') {
         chatParts.push({
@@ -1551,7 +1592,8 @@ const ops: WorkspaceOps = {
         applyDeskOp({ type: 'show-residual-insight' });
         return `${m.label} = ${m.value}, pinned beside the section.`;
       }
-      if (cfg.entity_type === 'section') openTreatyContext(splitSectionId(cfg.entity_id).treatyId);
+      const lineView = cfg.entity_type === 'statement-line' ? lineCase(cfg.entity_id)?.view : undefined;
+      if (lineView) openTreatyContext(lineView);
       const outcome = placeGeneric({
         id: `calc-${cfg.metric}-${cfg.entity_id}`,
         kind: 'widget',
@@ -1874,12 +1916,13 @@ function renderTopnav(): string {
   const drawerCount = state.drawer.length;
   const chatLabel = state.chatCollapsed ? 'Expand chat' : 'Collapse chat';
   return `<nav class="topnav">
-    <a href="/gallery.html">Gallery</a>
+    <a href="#gallery/issue">Gallery</a>
     <a href="#">Marketplace</a>
     <a href="#">Community</a>
     <a href="#">Ask AI</a>
     <div class="avatars"><span class="avatar"></span><span class="avatar"></span></div>
     <div class="topnav-tools">
+      <button type="button" class="model-toggle${state.modelView ? ' is-on' : ''}" data-action="toggle-model" aria-pressed="${state.modelView}" title="Show each value as the object-model slot it comes from">Model view</button>
       <button type="button" class="icon-btn drawer-toggle${state.drawerOpen ? ' is-open' : ''}${drawerCount > 0 ? ' has-items' : ''}" data-action="toggle-drawer" aria-expanded="${state.drawerOpen}" aria-haspopup="dialog" aria-label="Drawer${drawerCount > 0 ? `, ${drawerCount} items` : ''}" title="Drawer">
         ${iconDrawer()}
         ${drawerCount > 0 ? `<span class="drawer-count">${drawerCount}</span>` : ''}
@@ -2215,7 +2258,7 @@ function renderSectionPin(obj: TreatyObject, view: ViewState): string {
     ),
   ].join('');
   return `<label class="section-chip${state.flash === 'section' ? ' agent-touched' : ''}">
-    <span class="section-chip-label">${esc(sectionLabel)}</span>
+    <span class="section-chip-label">${modelView.on ? phField('section', 'name') : esc(sectionLabel)}</span>
     <span class="section-chip-caret" aria-hidden="true">▾</span>
     <select data-action="section" aria-label="Section focus">${options}</select>
   </label>`;
@@ -2232,6 +2275,7 @@ function renderThresholdChips(viewId: ViewId, view: ViewState): string {
 }
 
 function renderFilterToolbar(viewId: ViewId, view: ViewState, obj: TreatyObject): string {
+  if (modelView.on) return filterBarSlots();
   const fields = activeFilterFields(viewId, view.columnsByView[viewId]);
   const parts: string[] = [];
   if (viewId === 'sections') {
@@ -2277,7 +2321,7 @@ function renderSectionsTable(obj: TreatyObject, view: ViewState, tableId: string
       ${cols
         .map((c) => {
           const em = c.key === 'due' && r.dueEmphasis && view.highlightDue ? 'em' : undefined;
-          return tdCell(sectionCell(r, c.key), cellClass(c.role, em));
+          return tdCell(caseSlot('sections', c.key, sectionCell(r, c.key)), cellClass(c.role, em));
         })
         .join('')}
     </tr>`,
@@ -2287,8 +2331,8 @@ function renderSectionsTable(obj: TreatyObject, view: ViewState, tableId: string
   return `${renderFilterToolbar('sections', view, obj)}
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join('')}</tr></thead>
-        <tbody>${body}</tbody>
+        <thead><tr>${cols.map((c) => `<th${c.role === 'measure' ? ' class="num"' : ''}>${headerSlot(c.label)}</th>`).join('')}</tr></thead>
+        <tbody>${modelRows(body, cols.length)}</tbody>
       </table>
     </div>`;
 }
@@ -2323,15 +2367,15 @@ function renderContracts(obj: TreatyObject, view: ViewState, tableId: string): s
       : rows
           .map(
             (r) =>
-              `<tr>${cols.map((c) => tdCell(contractCell(r, c.key), cellClass(c.role))).join('')}</tr>`,
+              `<tr>${cols.map((c) => tdCell(caseSlot('contracts', c.key, contractCell(r, c.key)), cellClass(c.role))).join('')}</tr>`,
           )
           .join('');
 
   return `${renderFilterToolbar('contracts', view, obj)}
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join('')}</tr></thead>
-        <tbody>${body}</tbody>
+        <thead><tr>${cols.map((c) => `<th${c.role === 'measure' ? ' class="num"' : ''}>${headerSlot(c.label)}</th>`).join('')}</tr></thead>
+        <tbody>${modelRows(body, cols.length)}</tbody>
       </table>
     </div>`;
 }
@@ -2370,15 +2414,15 @@ function renderStatements(obj: TreatyObject, view: ViewState, tableId: string): 
       : rows
           .map(
             (r) =>
-              `<tr>${cols.map((c) => tdCell(statementCell(r, c.key), cellClass(c.role))).join('')}</tr>`,
+              `<tr>${cols.map((c) => tdCell(caseSlot('statements', c.key, statementCell(r, c.key)), cellClass(c.role))).join('')}</tr>`,
           )
           .join('');
 
   return `${renderFilterToolbar('statements', view, obj)}
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join('')}</tr></thead>
-        <tbody>${body}</tbody>
+        <thead><tr>${cols.map((c) => `<th${c.role === 'measure' ? ' class="num"' : ''}>${headerSlot(c.label)}</th>`).join('')}</tr></thead>
+        <tbody>${modelRows(body, cols.length)}</tbody>
       </table>
     </div>`;
 }
@@ -2401,15 +2445,15 @@ function renderSignedLines(obj: TreatyObject, view: ViewState, tableId: string):
       : rows
           .map(
             (r) =>
-              `<tr>${cols.map((c) => tdCell(signedCell(r, c.key), cellClass(c.role))).join('')}</tr>`,
+              `<tr>${cols.map((c) => tdCell(caseSlot('signed-lines', c.key, signedCell(r, c.key)), cellClass(c.role))).join('')}</tr>`,
           )
           .join('');
 
   return `${renderFilterToolbar('signed-lines', view, obj)}
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join('')}</tr></thead>
-        <tbody>${body}</tbody>
+        <thead><tr>${cols.map((c) => `<th${c.role === 'measure' ? ' class="num"' : ''}>${headerSlot(c.label)}</th>`).join('')}</tr></thead>
+        <tbody>${modelRows(body, cols.length)}</tbody>
       </table>
     </div>`;
 }
@@ -2436,13 +2480,13 @@ function renderTableObject(table: TableDeskObject): string {
   return `<section class="display-object${state.flash === 'tab' || state.flash === 'residual' ? ' agent-touched' : ''}${table.title ? ' is-pane' : ''}" data-table-id="${esc(table.id)}">
     <div class="display-head">
       <div>
-        <h3>${esc(heading)}</h3>
+        <h3>${modelView.on ? phField('contract', 'name') : esc(heading)}</h3>
         ${
           showChrome
             ? `<div class="pills">
-          <span class="pill">Signed line (blended) <span class="pill--num">${esc(obj.signedLineBlended)}</span></span>
-          <span class="pill">Settlement: ${esc(obj.settlement)}</span>
-          <span class="pill">${esc(obj.period)}</span>
+          <span class="pill">${labelSlot('Signed line (blended)')} <span class="pill--num">${modelView.on ? phField('contract', 'signedLineBlended') : esc(obj.signedLineBlended)}</span></span>
+          <span class="pill">${modelView.on ? `${ui('label', 'Settlement')} ${phField('contract', 'settlementBasis')}` : `Settlement: ${esc(obj.settlement)}`}</span>
+          <span class="pill">${modelView.on ? `${ui('label', 'Period')} ${phField('contract', 'period')}` : esc(obj.period)}</span>
         </div>`
             : `<div class="pills"><span class="pill">${esc(obj.label)}</span></div>`
         }
@@ -2459,8 +2503,8 @@ function renderTableObject(table: TableDeskObject): string {
     ${
       showChrome
         ? `<div class="residual${state.flash === 'residual' ? ' agent-touched' : ''}">
-      <strong>${esc(obj.residualNote)}</strong>
-      <span class="scale">${esc(obj.residualScale)}</span>
+      <strong>${modelView.on ? ui('summary', obj.residualNote) : esc(obj.residualNote)}</strong>
+      ${modelView.on ? '' : `<span class="scale">${esc(obj.residualScale)}</span>`}
     </div>`
         : ''
     }
@@ -2470,7 +2514,7 @@ function renderTableObject(table: TableDeskObject): string {
       ${TREATY_VIEW_CATALOG.filter((v) => view.enabledViews.has(v.id))
         .map(
           (v) =>
-            `<button type="button" role="tab" class="view-tab${tab === v.id ? ' active' : ''}" data-tab="${esc(v.id)}" data-table-id="${esc(table.id)}" aria-selected="${tab === v.id}">${esc(v.label)}</button>`,
+            `<button type="button" role="tab" class="view-tab${tab === v.id ? ' active' : ''}" data-tab="${esc(v.id)}" data-table-id="${esc(table.id)}" aria-selected="${tab === v.id}">${tabSlot(v.id, v.label)}</button>`,
         )
         .join('')}
     </div>`
@@ -2492,6 +2536,17 @@ function renderSectionDeskObject(sectionObj: SectionDeskObject): string {
   return renderSectionObject(sectionObj, treaty, row, {
     flash: state.flash === 'residual',
     showRemove: true,
+    // The card is a statement line: one section of the reinsurer's latest statement.
+    slots: modelView.on
+      ? {
+          title: phField('statement-line', 'section.name'),
+          parent: `${phField('statement', 'name')} · ${phField('statement', 'period')}`,
+          status: phField('statement-line', 'tieOut'),
+          itd: phField('statement-line', 'itd'),
+          previous: phField('statement-line', 'previous'),
+          due: phField('statement-line', 'due'),
+        }
+      : undefined,
   });
 }
 
@@ -2499,11 +2554,21 @@ function renderDeskObject(o: DeskObject): string {
   if (o.kind === 'table') return renderTableObject(o);
   if (o.kind === 'section') return renderSectionDeskObject(o);
   if (isGeneric(o)) return renderGenericObject(o);
-  return renderInsightWidget(o, {
+  return renderInsightWidget(modelView.on ? slotInsight(o) : o, {
     flash: state.flash === 'residual',
     showRemove: true,
     interactiveLinks: true,
   });
+}
+
+/** Model view of an insight pin: subject and status become slots, calculation values become [measure]. */
+function slotInsight(o: InsightDeskObject): InsightDeskObject {
+  const blocks = (bs: InsightDeskObject['blocks']) => bs.map((b) => (b.type === 'calculation' ? slotCalc(b) : b));
+  return {
+    ...o,
+    subjects: o.subjects?.map((sub) => ({ ...sub, label: '[reinsurer]', status: sub.status ? '[status] · [section]' : undefined, blocks: blocks(sub.blocks) })),
+    blocks: blocks(o.blocks),
+  };
 }
 
 function renderGenericObject(o: RecordDeskObject | ListDeskObject | WidgetDeskObject): string {
@@ -2697,9 +2762,10 @@ function renderDeskSurface(): string {
     </div>`;
   }
 
+  const legend = state.modelView ? renderModelLegend() : '';
   if (state.deskMode === 'browse') {
     const desk = renderDesk();
-    return `${desk || `<p class="home-lead">Nothing on the desk. Ask for a list or an entity.</p>`}
+    return `${legend}${desk || `<p class="home-lead">Nothing on the desk. Ask for a list or an entity.</p>`}
     ${renderDraftPanel()}`;
   }
 
@@ -2709,11 +2775,11 @@ function renderDeskSurface(): string {
     return renderDeskSurface();
   }
   const draft = renderDraftPanel();
-  return `<div class="case-banner">
+  return `${legend}<div class="case-banner">
       <span class="kind">${esc(KIND_LABEL[item.kind] || 'Case')}</span>
       <div class="case-banner-copy">
-        <h2>${esc(item.title)}</h2>
-        <span class="meta">${esc(item.detail)}</span>
+        <h2>${modelView.on ? phField('issue', 'title') : esc(item.title)}</h2>
+        <span class="meta">${modelView.on ? `${phField('issue', 'detail')} · ${ph('relationship', '→ statement', 'Issue · Statement · relationship')}` : esc(item.detail)}</span>
       </div>
     </div>
     ${renderDesk()}
@@ -2778,7 +2844,16 @@ function renderApp(): string {
   </div>`;
 }
 
+// The component gallery is bundled into the desk (the Claude artifact is a single page), routed by hash.
+const GALLERY_MOUNT = { base: 'gallery/', backHref: '#' };
+window.addEventListener('hashchange', () => render());
+
 function render(): void {
+  modelView.set(state.modelView);
+  if (location.hash.startsWith('#gallery')) {
+    app.innerHTML = renderGallery(GALLERY_MOUNT);
+    return;
+  }
   app.innerHTML = renderApp();
   bind();
   if (pendingDeskScroll && state.deskMode !== 'roster') {
@@ -2882,6 +2957,11 @@ function bind(): void {
       }
       if (action === 'expand-chat') {
         state.chatCollapsed = false;
+        render();
+        return;
+      }
+      if (action === 'toggle-model') {
+        state.modelView = !state.modelView;
         render();
         return;
       }

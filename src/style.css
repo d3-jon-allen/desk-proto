@@ -2930,3 +2930,114 @@ button {
   max-width: 100%;
   overflow-x: auto;
 }
+
+/* ---- Model view: values shown as object-model slots ---- */
+:root {
+  --cat-identity: var(--series-1);
+  --cat-type: var(--series-4);
+  --cat-stage: var(--series-4);
+  --cat-status: var(--series-4);
+  --cat-attribute: #8c8c8c;
+  --cat-measure: var(--series-3);
+  --cat-relationship: var(--series-5);
+}
+
+.ph {
+  --cat: var(--cat-attribute);
+  display: inline-block;
+  padding: 0 0.35em;
+  border: 1px solid color-mix(in srgb, var(--cat) 55%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--cat) 16%, transparent);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.82em;
+  font-weight: 400;
+  letter-spacing: 0;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: help;
+}
+
+.ph-identity { --cat: var(--cat-identity); }
+.ph-type { --cat: var(--cat-type); }
+.ph-stage { --cat: var(--cat-stage); }
+.ph-status { --cat: var(--cat-status); }
+.ph-attribute { --cat: var(--cat-attribute); }
+.ph-measure { --cat: var(--cat-measure); }
+.ph-relationship { --cat: var(--cat-relationship); }
+
+/* Page copy (label / header / summary): not data, so neutral and dashed. */
+.ph-ui {
+  --cat: var(--muted);
+  border-style: dashed;
+  background: transparent;
+  color: var(--muted);
+}
+
+.filter-slot .ph {
+  padding: 0.15em 0.6em;
+  border-radius: 999px;
+}
+
+.model-legend-sep {
+  width: 1px;
+  height: 1em;
+  margin: 0 0.25rem;
+  background: var(--border);
+}
+
+h2 .ph,
+h3 .ph {
+  font-size: 0.7em;
+  vertical-align: middle;
+}
+
+.model-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.5rem;
+  width: 100%;
+  max-width: var(--desk-wide);
+  padding: 0.6rem 0.85rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 0.8rem;
+}
+
+.model-legend-title {
+  font-weight: 600;
+  margin-right: 0.25rem;
+}
+
+.model-legend-note {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 0.75rem;
+}
+
+.model-toggle {
+  height: 2rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.model-toggle:hover {
+  color: var(--text);
+}
+
+.model-toggle.is-on {
+  border-color: var(--focus);
+  color: var(--text);
+  background: color-mix(in srgb, var(--focus) 18%, transparent);
+}
+
+.model-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}

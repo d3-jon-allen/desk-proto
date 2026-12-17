@@ -64,10 +64,10 @@ const id = (key: string, label: string, defaultOn = true): FieldDef => ({
   defaultOn,
 });
 
-/** Tie-out rollup used by the TOR case desk. */
+/** Tie-out: the reinsurer's latest statement by section (ITD / previously reported / Due). */
 const SECTIONS: ViewRecipe = {
   id: 'sections',
-  label: 'Sections',
+  label: 'Tie-out',
   defaultEnabled: true,
   columns: [
     dim('section', 'Section'),
@@ -78,13 +78,13 @@ const SECTIONS: ViewRecipe = {
   ],
 };
 
-/** Signed lines by entity — SIGNED_LINES_BY_ENTITY_COLUMNS on detail. */
+/** Sections (= signed lines): one row per section the reinsurer participates in. */
 const SIGNED_LINES: ViewRecipe = {
   id: 'signed-lines',
-  label: 'Signed lines',
+  label: 'Sections',
   defaultEnabled: false,
   columns: [
-    dim('section', 'Section', ['A', 'B', 'C', 'D']),
+    dim('section', 'Section'),
     dim('entity', 'Cedant entity'),
     measure('line', 'Signed line'),
     dim('commType', 'Commission type', ['Sliding scale', 'Provisional', 'Fixed']),
@@ -100,15 +100,15 @@ const SIGNED_LINES: ViewRecipe = {
   ],
 };
 
-/** Contracts tab — cedant economics grain on detail. */
+/** Participations: the reinsurer's share and waterfall economics per section. */
 const CONTRACTS: ViewRecipe = {
   id: 'contracts',
-  label: 'Contracts',
+  label: 'Participations',
   defaultEnabled: false,
   columns: [
     dim('reinsured', 'Cedant entity'),
     dim('section', 'Section'),
-    dim('currency', 'Ccy', ['USD', 'EUR', 'GBP', 'CAD', 'NOK', 'SEK']),
+    dim('currency', 'Ccy'),
     measure('signedLine', 'Signed line'),
     measure('subjectPremium', 'Subject premium'),
     measure('cedingCommission', 'Ceding commission'),
@@ -116,10 +116,10 @@ const CONTRACTS: ViewRecipe = {
   ],
 };
 
-/** Statements history tab on detail. */
+/** Transactions on the reinsurer's statements. */
 const STATEMENTS: ViewRecipe = {
   id: 'statements',
-  label: 'Statements',
+  label: 'Transactions',
   defaultEnabled: false,
   columns: [
     id('code', 'Transaction code'),

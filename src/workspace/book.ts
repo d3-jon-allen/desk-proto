@@ -4,8 +4,9 @@
  * DemoClaim, api/underwriting-referrals UnderwritingReferralDetails). Same seed
  * every load. Link fields hold the target entity's id.
  *
- * Demo assumption: each member's program cedes to one quota share treaty,
- * so policies reach reinsurers through member → treaty → reinsurer.
+ * Each member writes on one Accelerant carrier's paper (the cedant entity on
+ * a contract section), so policies reach reinsurers through
+ * member → carrier → section → participation → reinsurer.
  */
 
 /** Prototype "today" — matches data.ts TODAY (Feb 9, 2025). */
@@ -21,8 +22,8 @@ export interface MemberRow {
   name: string;
   region: string;
   programs: string;
-  /** Link → treaty the member's program cedes to. */
-  treaty: string;
+  /** Link → carrier whose paper the member writes on. */
+  carrier: string;
 }
 
 export type PolicyStatus = 'Active' | 'Pending renewal' | 'Expired' | 'Cancelled';
@@ -32,8 +33,6 @@ export interface PolicyRow {
   insured: string;
   /** Link → member */
   member: string;
-  /** Link → treaty (ceded to) */
-  treaty: string;
   program: string;
   product: string;
   lob: string;
@@ -117,19 +116,12 @@ export const REINSURERS: ReinsurerRow[] = [
   { id: 'allianz', name: 'Allianz' },
 ];
 
-/** Treaty id → reinsurer id (treaties live in data.ts). */
-export const TREATY_REINSURER: Record<string, string> = {
-  'tor-qs-2025': 'torgus-re',
-  'art-qs-2025': 'art',
-  'allianz-qs-2025': 'allianz',
-};
-
 export const MEMBERS: MemberRow[] = [
-  { id: 'northbridge', name: 'Northbridge Specialty', region: 'US-East', programs: 'Core, Binder', treaty: 'tor-qs-2025' },
-  { id: 'harbor-lane', name: 'Harbor Lane Underwriters', region: 'UK', programs: 'Core', treaty: 'tor-qs-2025' },
-  { id: 'cobalt', name: 'Cobalt Risk Partners', region: 'US-West', programs: 'Extended, Facultative', treaty: 'art-qs-2025' },
-  { id: 'meridian', name: 'Meridian Program Mgmt', region: 'EMEA', programs: 'Binder', treaty: 'allianz-qs-2025' },
-  { id: 'summit', name: 'Summit MGA', region: 'US-East', programs: 'Core, Extended', treaty: 'allianz-qs-2025' },
+  { id: 'northbridge', name: 'Northbridge Specialty', region: 'US-East', programs: 'Core, Binder', carrier: 'asic' },
+  { id: 'harbor-lane', name: 'Harbor Lane Underwriters', region: 'UK', programs: 'Core', carrier: 'aiuk' },
+  { id: 'cobalt', name: 'Cobalt Risk Partners', region: 'US-West', programs: 'Extended, Facultative', carrier: 'anic' },
+  { id: 'meridian', name: 'Meridian Program Mgmt', region: 'EMEA', programs: 'Binder', carrier: 'aiel' },
+  { id: 'summit', name: 'Summit MGA', region: 'US-East', programs: 'Core, Extended', carrier: 'asic' },
 ];
 
 const PRODUCTS: Record<string, string[]> = {
@@ -180,7 +172,6 @@ function generatePolicies(firstTerms: number, newBusiness: number): PolicyRow[] 
       policyNumber: `PL-${24100 + seq++ * 7}`,
       insured: prior?.insured ?? insuredName(),
       member: member.id,
-      treaty: member.treaty,
       program: prior?.program ?? pick(member.programs.split(', ')),
       product: prior?.product ?? pick(PRODUCTS[lob]!),
       lob,

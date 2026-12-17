@@ -228,14 +228,14 @@ export function buildTools(scope: Scope, ops: WorkspaceOps, chatParts: MessagePa
     },
     {
       name: 'add_widget',
-      description: `Adds a widget the data source fills. table: a treaty view (entity_type "treaty", entity_id, view); view sections is the context for a tie-out break. calculation: metric on entity_type + entity_id; placement "chat" attaches it to your reply. kpi: measure + agg over entity_type, with filters / related_to. breakdown: kpi plus segment_by (dimension or link path). trend: monthly policy-book series, measure gwp_written | premium_earned | policies_in_force | claims_incurred | claims_reported, optional segment_by (policy dimension or link), cumulative, from / to (YYYY-MM). retention: new / retained / lost premium by month. distribution: premium-per-policy bands, band_metric. trend, retention and distribution chart policies; filters and related_to choose which. Metrics: ${scope.metrics.map((m) => `${m.name} (${m.entityTypes.join(', ')})`).join('; ')}.`,
+      description: `Adds a widget the data source fills. table: a reinsurer's latest-statement case view (entity_type "statement" or "reinsurer", entity_id, view tie-out | sections | participations | transactions). calculation: metric on entity_type + entity_id; placement "chat" attaches it to your reply. kpi: measure + agg over entity_type, with filters / related_to. breakdown: kpi plus segment_by. trend: monthly policy-book series (measure gwp_written | premium_earned | policies_in_force | claims_incurred | claims_reported; optional segment_by, cumulative, from / to YYYY-MM). retention: new / retained / lost premium by month. distribution: premium-per-policy bands. Metrics: ${scope.metrics.map((m) => `${m.name} (${m.entityTypes.join(', ')})`).join('; ')}.`,
       inputSchema: {
         type: 'object',
         properties: {
           type: { type: 'string', enum: scope.widgets },
           entity_type: typeEnum,
           entity_id: { type: 'string' },
-          view: { type: 'string', enum: ['sections', 'signed-lines', 'contracts', 'statements'] },
+          view: { type: 'string', enum: ['tie-out', 'sections', 'participations', 'transactions'] },
           metric: { type: 'string', enum: scope.metrics.map((m) => m.name) },
           measure: { type: 'string' },
           agg: { type: 'string', enum: ['sum', 'count', 'avg'] },

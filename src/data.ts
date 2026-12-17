@@ -669,15 +669,15 @@ export const TREATIES: Record<string, TreatyObject> = {
     residualScale: 'Sliding scale restated 43.70% → 44.20% at 50% LR',
     sections: [
       {
-        section: 'A - US',
+        section: 'C - US',
         status: 'Open',
         itd: '$48,200,000',
         previous: '$47,050,000',
         due: '$1,150,000',
         dueEmphasis: true,
       },
-      { section: 'B - EU', status: 'Tied', itd: '€12,400,000', previous: '€12,400,000', due: '0' },
-      { section: 'C - UK', status: 'Tied', itd: '£6,800,000', previous: '£6,800,000', due: '0' },
+      { section: 'A - EU', status: 'Tied', itd: '€12,400,000', previous: '€12,400,000', due: '0' },
+      { section: 'B - UK', status: 'Tied', itd: '£6,800,000', previous: '£6,800,000', due: '0' },
     ],
     signedLines: [
       {
@@ -789,8 +789,8 @@ export const TREATIES: Record<string, TreatyObject> = {
         previous: '€2,100,000',
         due: '0',
       },
-      { section: 'A - US', status: 'Tied', itd: '$45,300,000', previous: '$45,300,000', due: '0' },
-      { section: 'C - EU', status: 'Tied', itd: '€12,000,000', previous: '€12,000,000', due: '0' },
+      { section: 'C - US', status: 'Tied', itd: '$45,300,000', previous: '$45,300,000', due: '0' },
+      { section: 'D - Nordics', status: 'Tied', itd: '€12,000,000', previous: '€12,000,000', due: '0' },
     ],
     signedLines: [],
     contracts: [],

@@ -7,12 +7,19 @@
 
 import type { ListDeskObject, RecordDeskObject, WidgetDeskObject } from '../desk.ts';
 import { renderCalculationBlock } from '../insight-render.ts';
+import type { CalculationBlock } from '../insight.ts';
 import { esc } from '../util.ts';
 import { dataSource, formatValue, type EntityRecord, type Filter, type Related } from './datasource.ts';
 import { entityType, resolveFieldPath } from './entity.ts';
 import { renderPremiumBands, renderRetention, renderTrend } from './charts.ts';
 import { monthLabel, premiumBands, retention, trend, windowOf, type TrendMeasure } from './ledger.ts';
+import { headerSlot, labelSlot, modelRows, modelView, ph, phField } from './model-view.ts';
 import { ACTIVE_SCOPE } from './scope.ts';
+
+/** A calculation with each value replaced by its slot ("[measure]"), labels kept. */
+export function slotCalc(calc: CalculationBlock): CalculationBlock {
+  return { ...calc, parts: calc.parts.map((p) => (p.kind === 'term' ? { ...p, value: '[measure]' } : p)) };
+}
 
 /** Lists page at this many rows. */
 export const LIST_PAGE_SIZE = 20;
@@ -80,7 +87,7 @@ function renderConnected(rec: EntityRecord): string {
     .map(
       (x) =>
         `<button type="button" class="connected-chip" data-related-list="${esc(x.t)}" data-related-type="${esc(rec.type)}" data-related-id="${esc(rec.id)}" title="${esc(x.via)}">
-          <span>${esc(entityType(x.t).plural)}</span><span class="connected-count num">${x.n}</span>
+          <span>${esc(entityType(x.t).plural)}</span><span class="connected-count num">${modelView.on ? '→' : x.n}</span>
         </button>`,
     )
     .join('');
@@ -97,8 +104,8 @@ export function renderRecord(obj: RecordDeskObject, opts: TemplateOptions = {}):
     .map((k) => {
       const field = type.fields.find((x) => x.key === k)!;
       return `<div class="context-item${obj.highlight === k ? ' is-highlight' : ''}">
-        <span class="context-label">${esc(field.label)}</span>
-        <span class="context-value">${linkedValue(rec, k)}</span>
+        <span class="context-label">${labelSlot(field.label)}</span>
+        <span class="context-value">${modelView.on ? phField(type.id, k) : linkedValue(rec, k)}</span>
       </div>`;
     })
     .join('');
@@ -106,16 +113,16 @@ export function renderRecord(obj: RecordDeskObject, opts: TemplateOptions = {}):
     .filter((x) => !(type.contextFields ?? []).includes(x.key) && x.key !== type.titleField && x.key !== 'id')
     .map(
       (x) => `<div class="kv${obj.highlight === x.key ? ' is-highlight' : ''}" data-field="${esc(x.key)}">
-        <dt>${esc(x.label)}</dt>
-        <dd class="${x.role === 'measure' ? 'num' : ''}">${linkedValue(rec, x.key)}</dd>
+        <dt>${labelSlot(x.label)}</dt>
+        <dd class="${x.role === 'measure' ? 'num' : ''}">${modelView.on ? phField(type.id, x.key) : linkedValue(rec, x.key)}</dd>
       </div>`,
     )
     .join('');
   return `<section class="section-object record-object${opts.flash ? ' agent-touched' : ''}" data-table-id="${esc(obj.id)}">
     <div class="section-object-head">
       <div>
-        <div class="record-crumb">${esc(type.plural)} / ${esc(rec.id)}</div>
-        <h3>${esc(rec.title)}</h3>
+        <div class="record-crumb">${esc(type.plural)} / ${modelView.on ? ph('identity', `${type.label.toLowerCase()} id`, `${type.label} · id · identity`) : esc(rec.id)}</div>
+        <h3>${modelView.on ? phField(type.id, type.titleField) : esc(rec.title)}</h3>
       </div>
       <div class="display-head-actions">${removeBtn(obj.id)}</div>
     </div>
@@ -148,7 +155,7 @@ export function renderList(obj: ListDeskObject, opts: TemplateOptions = {}): str
           .map(
             (r) => `<tr class="is-clickable" data-entity-open="${esc(type.id)}" data-entity-id="${esc(r.id)}">
         ${cols
-          .map((c) => `<td${c.measure ? ' class="num"' : ''}><span class="cell-text">${esc(cell(r, c.path, true))}</span></td>`)
+          .map((c) => `<td${c.measure ? ' class="num"' : ''}><span class="cell-text">${modelView.on ? phField(type.id, c.path) : esc(cell(r, c.path, true))}</span></td>`)
           .join('')}
       </tr>`,
           )
@@ -163,12 +170,12 @@ export function renderList(obj: ListDeskObject, opts: TemplateOptions = {}): str
     </div>
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr>${cols.map((c) => `<th${c.measure ? ' class="num"' : ''}>${esc(c.label)}</th>`).join('')}</tr></thead>
-        <tbody>${body}</tbody>
+        <thead><tr>${cols.map((c) => `<th${c.measure ? ' class="num"' : ''}>${headerSlot(c.label)}</th>`).join('')}</tr></thead>
+        <tbody>${modelRows(body, cols.length)}</tbody>
       </table>
     </div>
     ${
-      pages > 1
+      pages > 1 && !modelView.on
         ? `<div class="list-pager">
       <span class="list-pager-range num">${page * LIST_PAGE_SIZE + 1}–${page * LIST_PAGE_SIZE + rows.length} of ${shown.length}</span>
       <button type="button" class="btn btn-outline" data-list-page="${esc(obj.id)}" data-page="${page - 1}" ${page === 0 ? 'disabled' : ''} aria-label="Previous page">Previous</button>
@@ -210,9 +217,16 @@ export function renderWidget(obj: WidgetDeskObject, opts: TemplateOptions = {}):
       chart = renderPremiumBands(bands, obj.bandMetric ?? 'pct_gwp', obj.title);
       note = `Policies in force at end of ${monthLabel(asOf, true)}, by GWP per policy`;
     }
+    // Model view: say what the chart plots, as slots, above the (real-data) chart.
+    const modelNote =
+      obj.widget === 'trend'
+        ? `${ph('measure', obj.measure ?? 'measure')} per ${ph('attribute', 'month')}${obj.segmentBy ? ` split by ${phField('policy', obj.segmentBy)}` : ''} · summed over ${ph('identity', 'policy')}${obj.related ? ` joined to ${ph('relationship', `→ ${entityType(obj.related.type).label.toLowerCase()}`)}` : ''}`
+        : obj.widget === 'retention'
+          ? `${phField('policy', 'gwp')} by ${phField('policy', 'premiumType')} and ${phField('policy', 'renewalOutcome')} per ${ph('attribute', 'month')}`
+          : `${phField('policy', 'gwp')} share per ${ph('attribute', 'premium band')} over in-force ${ph('identity', 'policy')}`;
     return `<section class="display-object widget-object chart-object${flash}" data-table-id="${esc(obj.id)}">
       ${head}
-      <p class="chart-note">${esc(note)}</p>
+      <p class="chart-note">${modelView.on ? modelNote : esc(note)}</p>
       ${chart}
     </section>`;
   }
@@ -221,7 +235,7 @@ export function renderWidget(obj: WidgetDeskObject, opts: TemplateOptions = {}):
     const m = dataSource.metric(obj.metric!, obj.entityType, obj.entityId!);
     return `<section class="display-object widget-object${flash}" data-table-id="${esc(obj.id)}">
       ${head}
-      <div class="chat-calc-chip widget-calc">${renderCalculationBlock(m.calc, { compact: true })}</div>
+      <div class="chat-calc-chip widget-calc">${renderCalculationBlock(modelView.on ? slotCalc(m.calc) : m.calc, { compact: true })}</div>
     </section>`;
   }
 
@@ -239,7 +253,7 @@ export function renderWidget(obj: WidgetDeskObject, opts: TemplateOptions = {}):
     const total = agg === 'avg' && rows[0] ? rows[0].value : rows.reduce((s, r) => s + r.value, 0);
     return `<section class="display-object widget-object${flash}" data-table-id="${esc(obj.id)}">
       ${head}
-      <div class="kpi-value num">${esc(fmtAgg(obj.entityType, obj.measure, agg, total))}</div>
+      <div class="kpi-value num">${modelView.on ? (obj.measure ? phField(obj.entityType, obj.measure) : ph('measure', 'count')) : esc(fmtAgg(obj.entityType, obj.measure, agg, total))}</div>
     </section>`;
   }
 
@@ -247,9 +261,9 @@ export function renderWidget(obj: WidgetDeskObject, opts: TemplateOptions = {}):
   const bars = rows
     .map(
       (r) => `<div class="bar-row">
-        <span class="bar-label" title="${esc(r.label)}">${esc(r.label)}</span>
+        <span class="bar-label" title="${esc(r.label)}">${modelView.on && obj.segmentBy ? phField(obj.entityType, obj.segmentBy) : esc(r.label)}</span>
         <span class="bar-track"><span class="bar-fill" style="width:${((Math.abs(r.value) / max) * 100).toFixed(1)}%"></span></span>
-        <span class="bar-value num">${esc(fmtAgg(obj.entityType, obj.measure, agg, r.value))}</span>
+        <span class="bar-value num">${modelView.on ? (obj.measure ? phField(obj.entityType, obj.measure) : ph('measure', 'count')) : esc(fmtAgg(obj.entityType, obj.measure, agg, r.value))}</span>
       </div>`,
     )
     .join('');
